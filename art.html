@@ -1,0 +1,8 @@
+<!doctype html><html><body style="margin:0;background:#121A33">
+<script type="module">
+import { renderScene, SCENES } from '/src/art/index.ts';
+const id = new URLSearchParams(location.search).get('scene');
+const ids = id ? [id] : SCENES.map((s) => s.meta.id);
+for (const s of ids) { const t0 = performance.now(); const c = renderScene(s); c.id = 'scene-' + s; c.dataset.ms = String(Math.round(performance.now() - t0)); c.style.cssText = 'display:block;width:1600px'; document.body.appendChild(c); }
+window.__done = true;
+</script></body></html>
