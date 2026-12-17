@@ -1,0 +1,66 @@
+# Puzzeltijd: architecture and module contracts
+
+A cozy jigsaw puzzle web app (PWA) for an elderly Dutch grandma on an iPad. All UI text is Dutch.
+Mechanics are like cozy jigsaw apps; the look, name and art are our own.
+
+Stack: Vite + TypeScript, no UI framework. `npm run build` (tsc + vite). `npm run build:single` makes one self-contained HTML in `dist-single/` for the preview link, so do not rely on separate asset files at runtime (inline small SVG icons, no external fonts, no network).
+
+## Files and owners
+
+| File | What |
+|---|---|
+| `src/audio.ts` | Done. `unlockAudio()`, `sfx.{tick,carousel,pickup,snap,join,plop,special,shimmer,complete}()`, `soundEnabled()`, `setSoundEnabled(on)`. |
+| `src/shapes.ts` | Done. `rng(seed)`, `randomEdge`, `edgePoints`, `traceEdge`, `CUTE_SHAPES` (10), `cutePaths(id, ox, oy, size): Path2D[]` (union of sub-paths). |
+| `src/puzzle.ts` | Core worker: piece geometry and baking. |
+| `src/game.ts` | Core worker: the play screen canvas (board, tray, drag, snap, groups, celebration). |
+| `src/samples.ts` | Samples worker: procedural built-in pictures. |
+| `index.html`, `src/main.ts`, `src/style.css`, `public/` | UI worker: screens, carousel, photo input, toolbar, overlays, manifest. |
+
+## Contracts
+
+### `src/samples.ts`
+```ts
+export interface Sample { id: string; title: string }   // title in Dutch
+export const SAMPLES: Sample[];                          // 5 or 6 pictures
+export function drawSample(id: string): HTMLCanvasElement; // 1600x1200, deterministic
+export function sampleThumb(id: string, w: number): HTMLCanvasElement; // small version for the menu
+```
+
+### `src/game.ts`
+```ts
+export type PuzzleImage = HTMLCanvasElement | ImageBitmap; // max 2048px on the long side
+export interface GameOptions {
+  image: PuzzleImage;
+  cols: number; rows: number;
+  seed: number;
+  cuteId: string;               // one of CUTE_SHAPES ids, chosen at random by the caller
+  onNearlyDone(): void;          // fired once when 3 pieces are left -> UI shows "Bijna klaar!"
+  onCuteFound(name: string): void; // special piece locked -> UI shows e.g. "Je hebt een poesje gevonden!"
+  onComplete(): void;            // after the in-canvas celebration (~3 s) -> UI shows the Gefeliciteerd overlay
+}
+export class Game {
+  constructor(stage: HTMLElement, opts: GameOptions); // creates and owns a <canvas> filling `stage`
+  setPreview(on: boolean): void;   // show the whole picture large over the board until turned off
+  setEdgeFilter(on: boolean): void;// tray shows only border pieces (+ the special piece)
+  hint(): void;                    // pulse the home spot of the selected tray piece (or a random tray piece, which gets selected)
+  tidy(): void;                    // all loose (not locked) pieces go back into the tray
+  piecesLeft(): number;
+  destroy(): void;                 // remove listeners, free canvases (set width/height = 0)
+}
+export function gridFor(count: number, aspect: number): { cols: number; rows: number }; // aspect = w/h; cols*rows ≈ count, cells ≈ square, min 4x4
+export function previewLines(ctx: CanvasRenderingContext2D, cols: number, rows: number, w: number, h: number, seed: number): void; // draws faint cut lines (for the picker preview)
+```
+The Game listens to its own `resize` (ResizeObserver on stage) and re-lays out.
+
+### `src/main.ts` (UI)
+Screens: home (photo picker + sample grid) → picker (preview with cut lines, swipe carousel of piece counts 16/36/64/100/144/225/400 with Dutch level labels, big Start) → "Even voorbereiden…" → game (toolbar + stage) → Gefeliciteerd overlay (Nog een keer / Andere foto).
+Toolbar buttons (big, icon + Dutch word): Terug, Voorbeeld (hold-or-toggle), Randjes (toggle), Tip, Opruimen, Geluid aan/uit. Calls `unlockAudio()` in the first tap handler (on `pointerup`/`click`, not `pointerdown`). Chooses `cuteId` at random from `CUTE_SHAPES` and `seed` from `Date.now()`.
+
+## Design rules (from research)
+- Big targets: buttons at least 60 px, tray pieces at least 60 px tall.
+- Snap tolerance generous: 40% of a cell, at least 30 CSS px.
+- Tap-to-select then tap-to-place is first-class, besides dragging.
+- `touch-action: none`, `-webkit-user-select:none`, `-webkit-touch-callout:none`, non-passive `preventDefault` on touchstart/touchmove of the stage, block `contextmenu`, `setPointerCapture`, handle `pointercancel`, ignore second touches (palm).
+- Canvas memory on iOS is capped (~224–384 MB total): keep per-piece canvases small, bake shadows (no live shadowBlur except on the dragged group), free canvases on destroy.
+- Safe areas: `viewport-fit=cover`, `env(safe-area-inset-*)`. Re-layout on rotation.
+- Colors: warm, cozy, original (cream/wood/sage/terracotta), not purple gradients.
