@@ -7,7 +7,7 @@ import {
   buildEdges,
   hitPiece,
   Baker,
-  capScale,
+  MAX_SPRITE,
   cropFor,
   freeSprite,
   PAD,
@@ -35,6 +35,8 @@ export interface GameOptions {
   onEdgeFilterChange?(on: boolean): void;
   onProgress?(placed: number, total: number): void;
   onFirstMove?(): void;
+  /** board zoom changed (1 = fit); fired when a zoom gesture/animation settles */
+  onZoomChange?(zoom: number): void;
 }
 
 type PState = 'tray' | 'loose' | 'locked';
@@ -69,7 +71,14 @@ interface Particle {
   color: string;
 }
 
-type Mode = 'none' | 'press' | 'scroll' | 'drag' | 'tapPlace' | 'btn';
+type Mode = 'none' | 'press' | 'scroll' | 'drag' | 'tapPlace' | 'btn' | 'empty' | 'pan' | 'pinch' | 'idle';
+
+interface Rect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
 
 const TRAY_GAP = 14; // px between the visible outlines of tray neighbours
 const TRAY_EDGE = 22; // px before the first / after the last tray piece
@@ -77,6 +86,14 @@ const HOLD_MS = 250; // rest this long on a tray piece and it lifts
 const BTN_R = 27; // "back to start" button radius (54 px)
 
 const GLIDE_MS = 140;
+// zoom & pan
+const MAX_CELL = 110; // CSS px per cell at the largest zoom
+const COMFY_CELL = 90; // CSS px per cell for the double-tap zoom
+const ZOOM_MS = 250;
+const PINCH_WINDOW_MS = 150; // both fingers within this -> pinch, even if the first one hit a piece
+const SPRITE_BUDGET = 110 * 1024 * 1024; // bytes for all piece sprites (iOS caps total canvas memory)
+const EDGE_PAN = 48;
+const RECESS_M = 24; // px around the board bed for its soft edge // px band at the play-area edges that scrolls the zoomed board while dragging
 const BG_TOP = '#f1e6d4';
 const BG_BOTTOM = '#e7d6bd';
 const CONFETTI = ['#e07a5f', '#f2cc8f', '#81b29a', '#f4a261', '#e9c46a', '#d4a373', '#c97c5d', '#fff3e0'];
@@ -113,7 +130,12 @@ export class Game {
   private crop: Crop;
   private baker = new Baker();
   private sprites: Sprite[] = [];
-  private bakedScale = 0;
+  /** bake scale (device px per cell) of each sprite, and the scale the plan wants */
+  private spriteScale: number[] = [];
+  private wantScale: number[] = [];
+  private shadowScale: number[] = [];
+  private needBaseRepaint = false;
+  private lvT = 0;
   private pieces: PieceRT[] = [];
   private groups = new Map<number, number[]>();
   private nextGroup = 1;
@@ -133,7 +155,27 @@ export class Game {
   private boardH = 0;
   private cellPx = 1;
   /** board rect while playing (the celebration animates away from it) */
-  private home = { x: 0, y: 0, w: 1, h: 1 };
+  private home: Rect = { x: 0, y: 0, w: 1, h: 1 };
+  /** view: zoom (1 = fit) and the board origin on screen while playing (CSS px) */
+  private zoom = 1;
+  private viewX = 0;
+  private viewY = 0;
+  private anim: { t0: number; z0: number; z1: number; c0x: number; c0y: number; c1x: number; c1y: number } | null = null;
+  private pinch: { b: number; d0: number; z0: number; acx: number; acy: number } | null = null;
+  private p2x = 0;
+  private p2y = 0;
+  private panBX = 0;
+  private panBY = 0;
+  private panVX = 0;
+  private panVY = 0;
+  private lastTapT = 0;
+  private lastTapX = 0;
+  private lastTapY = 0;
+  private settleTimer = 0;
+  private reportedZoom = 1;
+  private dragStart: [number, number, number][] = [];
+  private dragHigh = false;
+  private celebFrom: Rect | null = null;
   /** tray: px per cell, bottom safe area, slot centres (content px), content width */
   private trayK = 64;
   private safeB = 0;
@@ -147,6 +189,11 @@ export class Game {
 
   private bg = document.createElement('canvas');
   private lock = document.createElement('canvas');
+  /** the board's recessed bed (fit size, drawn with the view transform) */
+  private recess = document.createElement('canvas');
+  /** sharp locked layer for the visible part of the board while zoomed (lvRect: its cells and device px per cell) */
+  private lv = document.createElement('canvas');
+  private lvRect: { x0: number; y0: number; k: number } | null = null;
 
   // input
   private pointerId: number | null = null;
@@ -239,6 +286,7 @@ export class Game {
     this.canvas.addEventListener('touchstart', this.prevent, { passive: false });
     this.canvas.addEventListener('touchmove', this.prevent, { passive: false });
     this.canvas.addEventListener('contextmenu', this.prevent);
+    this.canvas.addEventListener('wheel', this.onWheel, { passive: false });
     // iOS sometimes swallows pointerup/pointercancel (app switch, notification, palm): never stay stuck
     document.addEventListener('visibilitychange', this.onAway);
     window.addEventListener('blur', this.onAway);
@@ -296,6 +344,14 @@ export class Game {
     }
     this.hintId = id;
     this.hintT0 = now();
+    // zoomed in and the home spot is off-screen: glide the board so she can see it
+    if (this.zoom > 1.01) {
+      const g = this.pieces[id].g;
+      const sx = this.boardX + g.cx * this.cellPx;
+      const sy = this.boardY + g.cy * this.cellPx;
+      const m = this.cellPx;
+      if (sx < m || sx > this.W - m || sy < m || sy > this.playH - m) this.animateView(this.zoom, g.cx, g.cy);
+    }
     sfx.tick();
     this.invalidate();
   }
@@ -320,6 +376,18 @@ export class Game {
     this.invalidate();
   }
 
+  /** Zoom the board to `scale` (1 = fit), keeping the middle of the play area in place. */
+  zoomTo(scale: number) {
+    if (this.celebT0) return;
+    const [cx, cy] = this.toCell(this.W / 2, this.playH / 2);
+    this.animateView(scale, cx, cy);
+  }
+
+  /** Back to the whole board (fit). */
+  resetZoom() {
+    this.zoomTo(1);
+  }
+
   piecesLeft() {
     let n = 0;
     for (const p of this.pieces) if (p.state !== 'locked') n++;
@@ -334,6 +402,11 @@ export class Game {
     clearTimeout(this.bakeTimer);
     clearTimeout(this.holdTimer);
     this.bakeQueue = [];
+    if (this.bakeChan) {
+      this.bakeChan.port1.onmessage = null;
+      this.bakeChan.port1.close();
+      this.bakeChan = null;
+    }
     document.removeEventListener('visibilitychange', this.onAway);
     window.removeEventListener('blur', this.onAway);
     window.removeEventListener('pagehide', this.onAway);
@@ -350,11 +423,16 @@ export class Game {
     this.canvas.removeEventListener('touchstart', this.prevent);
     this.canvas.removeEventListener('touchmove', this.prevent);
     this.canvas.removeEventListener('contextmenu', this.prevent);
+    this.canvas.removeEventListener('wheel', this.onWheel);
+    clearTimeout(this.settleTimer);
     for (const s of this.sprites) freeSprite(s);
     this.sprites = [];
     this.baker.destroy();
     this.bg.width = this.bg.height = 0;
     this.lock.width = this.lock.height = 0;
+    this.recess.width = this.recess.height = 0;
+    this.lv.width = this.lv.height = 0;
+    this.lvRect = null;
     this.canvas.width = this.canvas.height = 0;
     this.canvas.remove();
     if ((window as any).__game === this) (window as any).__game = undefined;
@@ -370,11 +448,12 @@ export class Game {
     if (w === this.W && h === this.H && this.dpr === Math.min(3, window.devicePixelRatio || 1)) return;
     this.layout();
     this.repaintLocked();
+    this.needBaseRepaint = true;
     // draw right now: the canvas was just cleared by the resize, never show a blank frame
     this.dirty = false;
     if (this.draw(now(), 16)) this.invalidate();
     clearTimeout(this.rebakeTimer);
-    this.rebakeTimer = window.setTimeout(() => this.startRebake(), 120);
+    this.rebakeTimer = window.setTimeout(() => this.planBake(), 120);
   }
 
   /** Bottom safe area (home indicator) that overlaps the stage, in CSS px. */
@@ -401,6 +480,12 @@ export class Game {
   }
 
   private layout() {
+    // zoomed in: remember the zoom and the cell in the middle of the play area
+    let keep: { z: number; cx: number; cy: number } | null = null;
+    if (this.zoom > 1.01 && !this.celebT0) {
+      const [cx, cy] = this.toCell(this.W / 2, this.playH / 2);
+      keep = { z: this.anim ? this.anim.z1 : this.zoom, cx, cy };
+    }
     const W = Math.max(1, this.stage.clientWidth);
     const H = Math.max(1, this.stage.clientHeight);
     this.W = W;
@@ -435,28 +520,206 @@ export class Game {
       bh *= 0.97;
     }
     this.home = { x: (W - bw) / 2, y: (this.playH - bh) / 2, w: bw, h: bh };
-    this.setBoard(this.home);
+    this.anim = null;
+    this.panVX = this.panVY = 0;
+    if (this.celebT0) {
+      this.celebFrom = null;
+      this.setBoard(this.home);
+    } else if (keep) {
+      // rotated while zoomed: keep the zoom and what was in the middle
+      const z = Math.min(keep.z, this.maxZoom());
+      const k = this.baseCell() * z;
+      this.setView(z, W / 2 - keep.cx * k, this.playH / 2 - keep.cy * k);
+    } else this.setView(1, this.home.x, this.home.y);
     this.trayScroll = clamp(this.trayScroll, 0, this.maxScroll());
     this.trayChanged();
     for (const id of this.tray) this.pieces[id].tx = null;
 
-    this.paintBg(!this.celebT0);
+    this.paintBg();
+    this.paintRecess();
 
-    // locked layer
-    this.lock.width = Math.max(1, Math.round(this.boardW * this.dpr));
-    this.lock.height = Math.max(1, Math.round(this.boardH * this.dpr));
+    // locked layer (fit resolution, always complete) + the sharp zoomed view of it (re-rendered when settled)
+    this.lock.width = Math.max(1, Math.round(this.home.w * this.dpr));
+    this.lock.height = Math.max(1, Math.round(this.home.h * this.dpr));
+    this.freeLockView();
 
     // keep loose pieces reachable
     for (const gid of this.groups.keys()) this.clampGroup(gid, false);
   }
 
-  private setBoard(r: { x: number; y: number; w: number; h: number }) {
+  private setBoard(r: Rect) {
     this.boardX = r.x;
     this.boardY = r.y;
     this.boardW = r.w;
     this.boardH = r.h;
     this.cellPx = r.w / this.geom.cols;
   }
+
+  // -------------------------------------------------------------------------
+  // zoom & pan
+
+  /** CSS px per cell at zoom 1 (fit). */
+  private baseCell() {
+    return this.home.w / this.geom.cols;
+  }
+
+  private maxZoom() {
+    return Math.max(1, MAX_CELL / this.baseCell());
+  }
+
+  /** The reachable world in cell units: the whole play area at fit (board + parking room). */
+  private world(): [number, number, number, number] {
+    const bc = this.baseCell();
+    const { x, y } = this.home;
+    return [-x / bc, -y / bc, (this.W - x) / bc, (this.playH - y) / bc];
+  }
+
+  /** Board origin for zoom z, clamped so the view never leaves the world (fit play area). */
+  private clampView(z: number, x: number, y: number): [number, number] {
+    const { home, W, playH } = this;
+    return [clamp(x, W - (W - home.x) * z, home.x * z), clamp(y, playH - (playH - home.y) * z, home.y * z)];
+  }
+
+  private setView(z: number, x: number, y: number) {
+    z = clamp(z, 1, this.maxZoom());
+    [x, y] = this.clampView(z, x, y);
+    this.zoom = z;
+    this.viewX = x;
+    this.viewY = y;
+    if (!this.celebT0) this.setBoard({ x, y, w: this.home.w * z, h: this.home.h * z });
+    this.viewChanged();
+  }
+
+  private viewChanged() {
+    this.invalidate();
+    clearTimeout(this.settleTimer);
+    this.settleTimer = window.setTimeout(this.onViewSettled, 160);
+  }
+
+  private onViewSettled = () => {
+    if (this.destroyed || this.celebT0) return;
+    if (this.anim || this.mode === 'pinch') {
+      this.settleTimer = window.setTimeout(this.onViewSettled, 160);
+      return;
+    }
+    this.reportZoom();
+    this.planBake();
+  };
+
+  private reportZoom() {
+    if (Math.abs(this.zoom - this.reportedZoom) < 0.005) return;
+    this.reportedZoom = this.zoom;
+    this.opts.onZoomChange?.(this.zoom);
+  }
+
+  /** Glide to zoom z1 with cell point (cx, cy) in the middle of the play area. */
+  private animateView(z1: number, cx: number, cy: number) {
+    z1 = clamp(z1, 1, this.maxZoom());
+    const k1 = this.baseCell() * z1;
+    const [x1, y1] = this.clampView(z1, this.W / 2 - cx * k1, this.playH / 2 - cy * k1);
+    const [c0x, c0y] = this.toCell(this.W / 2, this.playH / 2);
+    this.panVX = this.panVY = 0;
+    this.anim = {
+      t0: now(),
+      z0: this.zoom,
+      z1,
+      c0x,
+      c0y,
+      c1x: (this.W / 2 - x1) / k1,
+      c1y: (this.playH / 2 - y1) / k1,
+    };
+    this.invalidate();
+  }
+
+  /** Double tap on the empty play area: fit <-> comfortable zoom centred on the tap. */
+  private toggleZoom(x: number, y: number) {
+    if (this.zoom > 1.05) {
+      const [cx, cy] = this.toCell(this.W / 2, this.playH / 2);
+      this.animateView(1, cx, cy);
+      return;
+    }
+    const z = clamp(COMFY_CELL / this.baseCell(), 1, this.maxZoom());
+    if (z <= 1.01) return;
+    const [cx, cy] = this.toCell(x, y);
+    this.animateView(z, cx, cy);
+  }
+
+  /** Per-frame view motion (zoom animation, pan fling, edge scrolling while dragging); true while moving. */
+  private stepView(t: number, dt: number): boolean {
+    if (this.celebT0) return false;
+    let busy = false;
+    if (this.anim) {
+      const a = this.anim;
+      const k = clamp((t - a.t0) / ZOOM_MS, 0, 1);
+      const e = k < 0.5 ? 4 * k * k * k : 1 - Math.pow(-2 * k + 2, 3) / 2;
+      const z = a.z0 * Math.pow(a.z1 / a.z0, e);
+      const cx = a.c0x + (a.c1x - a.c0x) * e;
+      const cy = a.c0y + (a.c1y - a.c0y) * e;
+      const kk = this.baseCell() * z;
+      if (k >= 1) this.anim = null;
+      this.setView(z, this.W / 2 - cx * kk, this.playH / 2 - cy * kk);
+      if (!this.anim) this.reportZoom();
+      busy = true;
+    } else if (this.mode !== 'pan' && (Math.abs(this.panVX) > 0.02 || Math.abs(this.panVY) > 0.02)) {
+      const bx = this.viewX;
+      const by = this.viewY;
+      this.setView(this.zoom, bx + this.panVX * dt, by + this.panVY * dt);
+      const f = Math.pow(0.93, dt / 16);
+      this.panVX = this.viewX === bx + this.panVX * dt ? this.panVX * f : 0;
+      this.panVY = this.viewY === by + this.panVY * dt ? this.panVY * f : 0;
+      busy = true;
+    }
+    if (this.mode === 'drag' && this.zoom > 1.01) {
+      // dragging a piece near the edge of the zoomed play area scrolls the board along
+      const x = this.lastX;
+      const y = this.lastY;
+      const E = EDGE_PAN;
+      let vx = 0;
+      let vy = 0;
+      if (x < E) vx = (E - x) / E;
+      else if (x > this.W - E) vx = -(x - (this.W - E)) / E;
+      if (y < E) vy = (E - y) / E;
+      else if (this.dragHigh && y > this.playH - E && y < this.trayTop() - 4) vy = -(y - (this.playH - E)) / E;
+      if (vx || vy) {
+        const sp = 0.8 * Math.min(dt, 32);
+        const bx = this.viewX;
+        const by = this.viewY;
+        this.setView(this.zoom, bx + vx * sp, by + vy * sp);
+        if (this.viewX !== bx || this.viewY !== by) {
+          this.moveDragged(x, y);
+          busy = true;
+        }
+      }
+    }
+    return busy;
+  }
+
+  private moveDragged(x: number, y: number) {
+    const [cx, cy] = this.toCell(x, y);
+    for (const id of this.groups.get(this.dragGroup) ?? []) {
+      const p = this.pieces[id];
+      p.x = cx + p.dx;
+      p.y = cy + p.dy;
+    }
+  }
+
+  private onWheel = (e: WheelEvent) => {
+    if (this.celebT0 || this.preview || this.mode === 'pinch') return;
+    const r = this.canvas.getBoundingClientRect();
+    const x = e.clientX - r.left;
+    const y = e.clientY - r.top;
+    if (y >= this.trayTop()) return;
+    if (e.cancelable) e.preventDefault();
+    this.anim = null;
+    if (e.ctrlKey) {
+      // trackpad pinch / ctrl+wheel: zoom around the cursor
+      const z = clamp(this.zoom * Math.exp(-e.deltaY * 0.01), 1, this.maxZoom());
+      const [ax, ay] = this.toCell(x, y);
+      const k = this.baseCell() * z;
+      this.setView(z, x - ax * k, y - ay * k);
+    } else if (this.zoom > 1.01) this.setView(this.zoom, this.viewX - e.deltaX, this.viewY - e.deltaY);
+    if (this.mode === 'drag') this.moveDragged(this.lastX, this.lastY);
+  };
 
   /** Board rect for the celebration: centred on the whole stage, as large as fits with the frame. */
   private celebRect() {
@@ -466,8 +729,8 @@ export class Game {
     return { x: (this.W - w) / 2, y: (this.H - h) / 2, w, h };
   }
 
-  /** Background gradient (+ the recessed board while playing), cached in `bg`. */
-  private paintBg(withBoard: boolean) {
+  /** Background gradient + vignette, cached in `bg` (the board bed is separate: it moves with the zoom). */
+  private paintBg() {
     const { W, H, dpr } = this;
     this.bg.width = this.canvas.width;
     this.bg.height = this.canvas.height;
@@ -479,98 +742,308 @@ export class Game {
     b.fillStyle = grad;
     b.fillRect(0, 0, W, H);
     // soft vignette
-    const cy = withBoard ? this.playH / 2 : H / 2;
+    const cy = this.celebT0 ? H / 2 : this.playH / 2;
     const vg = b.createRadialGradient(W / 2, cy, Math.min(W, H) * 0.3, W / 2, cy, Math.max(W, H) * 0.8);
     vg.addColorStop(0, 'rgba(255,250,240,0.35)');
     vg.addColorStop(1, 'rgba(120,80,40,0.10)');
     b.fillStyle = vg;
     b.fillRect(0, 0, W, H);
-    if (!withBoard) return;
-    const { x, y, w, h } = this.home;
+  }
+
+  /** The recessed board bed at fit size, with RECESS_M px around it for the soft edges. */
+  private paintRecess() {
+    const { dpr } = this;
+    const { w, h } = this.home;
+    const M = RECESS_M;
+    this.recess.width = Math.max(1, Math.round((w + 2 * M) * dpr));
+    this.recess.height = Math.max(1, Math.round((h + 2 * M) * dpr));
+    const b = this.recess.getContext('2d')!;
+    b.setTransform(dpr, 0, 0, dpr, M * dpr, M * dpr);
     b.save();
     b.shadowColor = 'rgba(255,255,255,0.7)';
     b.shadowOffsetY = 1.5;
     b.shadowBlur = 0;
-    roundRect(b, x, y, w, h, 6);
+    roundRect(b, 0, 0, w, h, 6);
     b.fillStyle = '#f8f0e2';
     b.fill();
     b.restore();
     b.save();
-    roundRect(b, x, y, w, h, 6);
+    roundRect(b, 0, 0, w, h, 6);
     b.clip();
     b.shadowColor = 'rgba(110,70,30,0.30)';
     b.shadowBlur = 14;
     b.shadowOffsetY = 3;
     b.lineWidth = 20;
     b.strokeStyle = 'rgba(0,0,0,1)';
-    roundRect(b, x - 10, y - 10, w + 20, h + 20, 14);
+    roundRect(b, -10, -10, w + 20, h + 20, 14);
     b.stroke();
     b.restore();
   }
 
-  private targetScale() {
-    return capScale(this.geom, this.cellPx * this.dpr);
+  /** Bake scale (device px per cell) a sprite of this piece may have: MAX_SPRITE px on its long side. */
+  private capFor(g: PieceGeom) {
+    return Math.max(4, MAX_SPRITE / Math.max(g.bw, g.bh));
+  }
+
+  /** Estimated bytes of a piece's sprite canvas at bake scale s (+ its shadow canvas, which stays at the fit scale). */
+  private spriteBytes(g: PieceGeom, s: number, withShadow = false) {
+    const w = Math.ceil(g.bw * s);
+    const h = Math.ceil(g.bh * s);
+    const pad = Math.ceil(Math.max(2, 0.04 * s) * 1.6);
+    return 4 * (w * h + (withShadow ? (Math.ceil(w / 2) + 2 * pad) * (Math.ceil(h / 2) + 2 * pad) : 0));
   }
 
   private bake() {
-    const scale = this.targetScale();
-    this.bakedScale = scale;
+    const base = this.baseCell() * this.dpr;
     this.bakeQueue = [];
     const old = this.sprites;
-    this.sprites = this.geom.pieces.map((p, i) => this.baker.bakePiece(this.geom, p, this.opts.image, this.crop, scale, old[i]));
+    this.spriteScale = this.geom.pieces.map((g) => Math.min(base, this.capFor(g)));
+    this.shadowScale = this.spriteScale.slice();
+    this.wantScale = this.spriteScale.slice();
+    this.sprites = this.geom.pieces.map((p, i) =>
+      this.baker.bakePiece(this.geom, p, this.opts.image, this.crop, this.spriteScale[i], old[i]),
+    );
     this.repaintLocked();
   }
 
   /**
-   * Re-bake at the new size in small time slices so a rotation never freezes the screen.
-   * Old sprites keep being drawn (scaled) until their turn; visible tray and loose pieces go first.
+   * Decide each piece's bake scale for the current view and re-bake what differs, in small time
+   * slices so zooming or a rotation never freezes the screen. Old sprites keep being drawn (scaled)
+   * until their turn. Every piece gets the fit scale; while zoomed, the pieces in view (loose first,
+   * then locked) get the zoomed scale until the memory budget is used up. `front` goes first.
    */
-  private startRebake() {
-    if (this.destroyed || this.celebT0) return;
-    const s = this.targetScale();
-    if (Math.abs(s - this.bakedScale) / this.bakedScale <= 0.01 && !this.bakeQueue.length) return;
-    this.bakedScale = s;
-    const first = new Set<number>([...this.z, ...this.visibleTray().slice(0, 30)]);
-    const rest = this.pieces.map((p) => p.g.id).filter((id) => !first.has(id));
-    this.bakeQueue = [...first, ...rest];
+  private planBake(front: number[] = []) {
+    if (this.destroyed || this.celebT0 || !this.sprites.length) return;
+    const geo = this.geom.pieces;
+    const base = this.baseCell() * this.dpr;
+    const z = this.anim ? this.anim.z1 : this.zoom;
+    const want = geo.map((g) => Math.min(base, this.capFor(g)));
+    let total = 0;
+    for (const g of geo) total += this.spriteBytes(g, want[g.id], true);
+    const hiIds: number[] = [];
+    if (z > 1.02) {
+      const hi = base * z;
+      // the visible cells, with a little margin for panning
+      const [vx0, vy0] = this.toCell(-this.cellPx, -this.cellPx);
+      const [vx1, vy1] = this.toCell(this.W + this.cellPx, this.trayTop() + this.cellPx);
+      const inView = (p: PieceRT) => {
+        const x = p.state === 'locked' ? p.g.bx : p.x;
+        const y = p.state === 'locked' ? p.g.by : p.y;
+        return x + p.g.bw > vx0 && x < vx1 && y + p.g.bh > vy0 && y < vy1;
+      };
+      const cand: number[] = [...front];
+      for (let i = this.z.length - 1; i >= 0; i--) if (inView(this.pieces[this.z[i]])) cand.push(this.z[i]);
+      // locked pieces from the middle of the view outwards, so the centre sharpens first
+      const [mx, my] = this.toCell(this.W / 2, this.playH / 2);
+      const locked = this.pieces.filter((p) => p.state === 'locked' && inView(p));
+      const dist = (p: PieceRT) => Math.hypot(p.g.cx - mx, p.g.cy - my);
+      locked.sort((a, b) => dist(a) - dist(b));
+      for (const p of locked) cand.push(p.g.id);
+      const seen = new Set<number>();
+      for (const id of cand) {
+        if (seen.has(id)) continue;
+        seen.add(id);
+        const g = geo[id];
+        const s = Math.min(hi, this.capFor(g));
+        const inc = this.spriteBytes(g, s) - this.spriteBytes(g, want[id]);
+        if (total + inc > SPRITE_BUDGET) continue;
+        total += inc;
+        want[id] = s;
+        hiIds.push(id);
+      }
+    }
+    this.wantScale = want;
+    const off = (id: number) =>
+      Math.abs(this.spriteScale[id] - want[id]) > 0.04 * want[id] ||
+      Math.abs(this.shadowScale[id] - Math.min(base, this.capFor(geo[id]))) > 0.04 * want[id];
+    const q = hiIds.filter(off);
+    const qs = new Set(q);
+    for (const g of geo) if (!qs.has(g.id) && off(g.id)) q.push(g.id);
+    this.bakeQueue = q;
     clearTimeout(this.bakeTimer);
-    this.pumpBake();
+    this.lvT = now();
+    this.yieldBake();
   }
 
   private pumpBake = () => {
     if (this.destroyed) return;
+    if ((this.mode === 'pinch' || this.anim) && this.bakeQueue.length) {
+      // never bake during a pinch or zoom glide: it would cost frames; carry on when it settles
+      this.bakeTimer = window.setTimeout(this.pumpBake, 60);
+      return;
+    }
     const t0 = now();
-    const s = this.bakedScale;
     let any = false;
-    while (this.bakeQueue.length && now() - t0 < 7) {
+    let lockedUp = false;
+    // shorter slices while a finger is moving the view, so the gesture stays smooth
+    const slice = this.mode === 'pan' || this.mode === 'drag' ? 5 : 9;
+    while (this.bakeQueue.length && now() - t0 < slice) {
       const id = this.bakeQueue.shift()!;
-      this.sprites[id] = this.baker.bakePiece(this.geom, this.geom.pieces[id], this.opts.image, this.crop, s, this.sprites[id]);
+      const s = this.wantScale[id];
+      if (s > this.spriteScale[id] && this.pieces[id].state === 'locked') lockedUp = true;
+      // the shadow stays at the fit scale (it is soft anyway): re-blur it only when that scale changed
+      const g = this.geom.pieces[id];
+      const sh = Math.min(this.baseCell() * this.dpr, this.capFor(g));
+      const keep = Math.abs(this.shadowScale[id] - sh) <= 0.04 * sh;
+      this.sprites[id] = this.baker.bakePiece(this.geom, g, this.opts.image, this.crop, keep ? s : sh, this.sprites[id], keep);
+      if (!keep) {
+        this.shadowScale[id] = sh;
+        // baked at the shadow's scale: do the zoomed scale next round
+        if (Math.abs(s - sh) > 0.04 * s) this.bakeQueue.unshift(id);
+        this.spriteScale[id] = sh;
+      } else this.spriteScale[id] = s;
       any = true;
     }
-    if (this.bakeQueue.length) this.bakeTimer = window.setTimeout(this.pumpBake, 0);
-    else this.repaintLocked();
+    if (this.bakeQueue.length) {
+      this.yieldBake();
+      // show the sharper locked pieces as they come, a few times a second
+      if (lockedUp && now() - this.lvT > 250 && this.mode !== 'pinch' && !this.anim) {
+        this.lvT = now();
+        this.renderLockView();
+      }
+    } else this.finishBake();
     if (any) this.invalidate();
   };
+
+  /** Next bake slice as soon as the browser had a turn (a message, not setTimeout's 4 ms clamp). */
+  private bakeChan: MessageChannel | null = null;
+  private yieldBake() {
+    clearTimeout(this.bakeTimer);
+    if (!this.bakeChan) {
+      this.bakeChan = new MessageChannel();
+      this.bakeChan.port1.onmessage = () => this.pumpBake();
+    }
+    this.bakeChan.port2.postMessage(0);
+  }
+
+  private finishBake() {
+    if (this.needBaseRepaint) {
+      this.needBaseRepaint = false;
+      this.repaintLocked();
+    } else this.renderLockView();
+    if (import.meta.env?.DEV) {
+      const m = this.memory();
+      console.log(`[zoom] zoom ${this.zoom.toFixed(2)} canvas memory ~${m.total.toFixed(1)} MB (sprites ${m.sprites.toFixed(1)} MB)`);
+    }
+  }
+
+  /** Estimated canvas memory in MB (4 bytes per pixel). */
+  private memory() {
+    const px = (c: { width: number; height: number }) => c.width * c.height * 4;
+    let sp = 0;
+    for (const s of this.sprites) sp += px(s.canvas) + px(s.shadow);
+    let other = px(this.canvas) + px(this.bg) + px(this.lock) + px(this.lv) + px(this.recess);
+    if (this.hintCache) other += px(this.hintCache.c);
+    other += 2 * MAX_SPRITE * MAX_SPRITE * 4; // baker scratch canvases (at most)
+    const MB = 1024 * 1024;
+    return { sprites: sp / MB, total: (sp + other) / MB };
+  }
 
   private repaintLocked() {
     const c = this.lock.getContext('2d')!;
     c.setTransform(1, 0, 0, 1, 0, 0);
     c.clearRect(0, 0, this.lock.width, this.lock.height);
-    if (!this.sprites.length) return;
-    const k = this.lock.width / this.geom.cols;
-    c.setTransform(k, 0, 0, this.lock.height / this.geom.rows, 0, 0);
-    for (const p of this.pieces) {
-      if (p.state === 'locked' && !this.settling.includes(p.g.id)) this.paintLocked(p, c);
+    if (this.sprites.length) {
+      const k = this.lock.width / this.geom.cols;
+      c.setTransform(k, 0, 0, this.lock.height / this.geom.rows, 0, 0);
+      for (const p of this.pieces) {
+        if (p.state === 'locked' && !this.settling.includes(p.g.id)) this.paintLocked(p, c);
+      }
     }
+    this.renderLockView();
+  }
+
+  private freeLockView() {
+    this.lvRect = null;
+    this.lv.width = this.lv.height = 0;
+  }
+
+  /**
+   * While zoomed: render the locked pieces in view, at screen resolution and pixel-aligned,
+   * into `lv`. While the view moves it is drawn scaled; the fit-resolution `lock` fills the rest.
+   */
+  private renderLockView() {
+    if (this.celebT0 || this.zoom <= 1.02 || !this.sprites.length) {
+      if (this.lvRect) this.freeLockView();
+      return;
+    }
+    const { dpr } = this;
+    const dx0 = Math.floor(Math.max(this.boardX, 0) * dpr);
+    const dy0 = Math.floor(Math.max(this.boardY, 0) * dpr);
+    const dx1 = Math.ceil(Math.min(this.boardX + this.boardW, this.W) * dpr);
+    const dy1 = Math.ceil(Math.min(this.boardY + this.boardH, this.trayTop() + 24) * dpr);
+    if (dx1 - dx0 < 2 || dy1 - dy0 < 2) {
+      this.freeLockView();
+      return;
+    }
+    const k = this.cellPx * dpr;
+    const x0 = (dx0 / dpr - this.boardX) / this.cellPx;
+    const y0 = (dy0 / dpr - this.boardY) / this.cellPx;
+    const w = dx1 - dx0;
+    const h = dy1 - dy0;
+    if (this.lv.width !== w || this.lv.height !== h) {
+      this.lv.width = w;
+      this.lv.height = h;
+    }
+    const c = this.lv.getContext('2d')!;
+    c.setTransform(1, 0, 0, 1, 0, 0);
+    c.clearRect(0, 0, w, h);
+    this.lvRect = { x0, y0, k };
+    const x1 = x0 + w / k;
+    const y1 = y0 + h / k;
+    c.setTransform(k, 0, 0, k, -x0 * k, -y0 * k);
+    for (const p of this.pieces) {
+      if (p.state !== 'locked' || this.settling.includes(p.g.id)) continue;
+      const g = p.g;
+      if (g.bx + g.bw < x0 || g.bx > x1 || g.by + g.bh < y0 || g.by > y1) continue;
+      c.drawImage(this.sprites[g.id].canvas, g.bx, g.by, g.bw, g.bh);
+    }
+    this.invalidate();
   }
 
   private paintLocked(p: PieceRT, c?: CanvasRenderingContext2D) {
+    const g = p.g;
     if (!c) {
       c = this.lock.getContext('2d')!;
       c.setTransform(this.lock.width / this.geom.cols, 0, 0, this.lock.height / this.geom.rows, 0, 0);
+      const r = this.lvRect;
+      if (r) {
+        const v = this.lv.getContext('2d')!;
+        v.setTransform(r.k, 0, 0, r.k, -r.x0 * r.k, -r.y0 * r.k);
+        v.drawImage(this.sprites[g.id].canvas, g.bx, g.by, g.bw, g.bh);
+      }
     }
-    const g = p.g;
     c.drawImage(this.sprites[g.id].canvas, g.bx, g.by, g.bw, g.bh);
+  }
+
+  /** The locked layer at the current view: the sharp zoomed part where we have it, the fit layer elsewhere. */
+  private drawLocked() {
+    const ctx = this.ctx;
+    const { boardX: x, boardY: y, boardW: w, boardH: h, cellPx: cp } = this;
+    const r = this.lvRect;
+    if (!r || this.celebT0) {
+      ctx.drawImage(this.lock, x, y, w, h);
+      return;
+    }
+    const lx = x + r.x0 * cp;
+    const ly = y + r.y0 * cp;
+    const lw = (this.lv.width / r.k) * cp;
+    const lh = (this.lv.height / r.k) * cp;
+    const vx0 = Math.max(x, 0);
+    const vy0 = Math.max(y, 0);
+    const vx1 = Math.min(x + w, this.W);
+    const vy1 = Math.min(y + h, this.trayTop() + 20);
+    const covers = lx <= vx0 + 0.5 && ly <= vy0 + 0.5 && lx + lw >= vx1 - 0.5 && ly + lh >= vy1 - 0.5;
+    if (!covers) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(x, y, w, h);
+      ctx.rect(lx, ly, lw, lh);
+      ctx.clip('evenodd');
+      ctx.drawImage(this.lock, x, y, w, h);
+      ctx.restore();
+    }
+    ctx.drawImage(this.lv, lx, ly, lw, lh);
   }
 
   // -------------------------------------------------------------------------
@@ -764,9 +1237,9 @@ export class Game {
       y0 = Math.min(y0, cy - half);
       y1 = Math.max(y1, cy + half);
     }
-    const m = 6 / this.cellPx;
-    const [ax0, ay0] = this.toCell(0, 0);
-    const [ax1, ay1] = this.toCell(this.W, this.playH);
+    // the whole fit play area stays reachable (also while zoomed in: she can pan there)
+    const m = 6 / this.baseCell();
+    const [ax0, ay0, ax1, ay1] = this.world();
     const fit = (lo: number, hi: number, a: number, b: number) => {
       if (hi - lo > b - a - 2 * m) return (a + b) / 2 - (lo + hi) / 2;
       if (lo < a + m) return a + m - lo;
@@ -792,6 +1265,8 @@ export class Game {
 
   private onDown = (e: PointerEvent) => {
     if (this.pointerId !== null) {
+      // a second finger: a pinch on the play area, otherwise ignored (palm)
+      if (e.pointerId !== this.pointerId && !e.isPrimary && this.tryPinch(e)) return;
       // a new primary pointer while one is "active" means we missed its pointerup: drop the stale one
       if (e.isPrimary && e.pointerId !== this.pointerId) this.resetPointer();
       else return;
@@ -835,20 +1310,104 @@ export class Game {
         this.scrollStart = this.trayScroll;
       }
     } else {
+      // a finger on the board stops a zoom glide or a pan fling where it is
+      this.anim = null;
+      this.panVX = this.panVY = 0;
       const id = this.hitLoose(x, y);
       if (id !== null) {
         this.startDrag(this.pieces[id].group, x, y, false);
       } else {
-        this.mode = this.selected !== null ? 'tapPlace' : 'none';
+        this.mode = this.selected !== null ? 'tapPlace' : 'empty';
       }
     }
     this.invalidate();
   };
 
+  /**
+   * Second finger down. Pinch when both fingers are on the play area and the first one is on the
+   * empty board (or panning), or grabbed a piece less than PINCH_WINDOW_MS ago without really moving
+   * it (then the piece is put back). A finger landing during a real drag stays ignored (palm).
+   */
+  private tryPinch(e: PointerEvent): boolean {
+    if (e.pointerType === 'mouse' || this.celebT0 || this.preview || this.pinch) return false;
+    const [x, y] = this.local(e);
+    const top = this.trayTop();
+    if (y >= top || this.downY >= top || this.lastY >= top) return false;
+    if (this.maxZoom() <= 1.01) return false;
+    if (this.mode === 'drag') {
+      if (this.dragFromTray || now() - this.downT > PINCH_WINDOW_MS || this.moved > 24) return false;
+      // undo the grab: the pieces go back where they were, no drop, no sound
+      for (const [id, px, py] of this.dragStart) {
+        const p = this.pieces[id];
+        p.x = px;
+        p.y = py;
+      }
+      this.dragGroup = -1;
+      this.dragFromTray = false;
+    } else if (this.mode !== 'empty' && this.mode !== 'tapPlace' && this.mode !== 'pan') return false;
+    try {
+      this.canvas.setPointerCapture(e.pointerId);
+    } catch {
+      /* ignore */
+    }
+    this.p2x = x;
+    this.p2y = y;
+    const mx = (this.lastX + x) / 2;
+    const my = (this.lastY + y) / 2;
+    const [acx, acy] = this.toCell(mx, my);
+    this.pinch = { b: e.pointerId, d0: Math.max(20, Math.hypot(x - this.lastX, y - this.lastY)), z0: this.zoom, acx, acy };
+    this.mode = 'pinch';
+    this.moved = 999;
+    this.anim = null;
+    this.panVX = this.panVY = 0;
+    clearTimeout(this.holdTimer);
+    this.invalidate();
+    return true;
+  }
+
+  private pinchMove() {
+    const pz = this.pinch!;
+    const d = Math.max(1, Math.hypot(this.p2x - this.lastX, this.p2y - this.lastY));
+    const z = clamp((pz.z0 * d) / pz.d0, 1, this.maxZoom());
+    const mx = (this.lastX + this.p2x) / 2;
+    const my = (this.lastY + this.p2y) / 2;
+    const k = this.baseCell() * z;
+    this.setView(z, mx - pz.acx * k, my - pz.acy * k);
+  }
+
+  /** One pinch finger lifted: the other one keeps panning (or is ignored at fit). */
+  private endPinch(liftedId: number) {
+    const pz = this.pinch!;
+    this.pinch = null;
+    try {
+      this.canvas.releasePointerCapture(liftedId);
+    } catch {
+      /* ignore */
+    }
+    if (liftedId === this.pointerId) {
+      this.pointerId = pz.b;
+      this.lastX = this.p2x;
+      this.lastY = this.p2y;
+    }
+    this.downX = this.lastX;
+    this.downY = this.lastY;
+    this.lastT = now();
+    this.moved = 999; // never a tap
+    this.mode = this.zoom > 1.01 ? 'pan' : 'idle';
+    this.panBX = this.viewX;
+    this.panBY = this.viewY;
+    this.panVX = this.panVY = 0;
+    // hardly zoomed: settle back to fit
+    if (this.zoom > 1 && this.zoom < 1.06) this.resetZoom();
+    this.viewChanged();
+  }
+
   private startDrag(gid: number, x: number, y: number, fromTray: boolean) {
     this.mode = 'drag';
     this.dragGroup = gid;
     this.dragFromTray = fromTray;
+    this.dragHigh = false;
+    this.dragStart = [];
     const [cx, cy] = this.toCell(x, y);
     for (const id of this.groups.get(gid)!) {
       const p = this.pieces[id];
@@ -859,12 +1418,25 @@ export class Game {
       p.ox = p.oy = 0;
       p.dx = p.x - cx;
       p.dy = p.y - cy;
+      this.dragStart.push([id, p.x, p.y]);
     }
     this.raise(gid);
     if (this.hintId !== null && this.groups.get(gid)!.includes(this.hintId)) this.hintId = null;
   }
 
   private onMove = (e: PointerEvent) => {
+    if (this.mode === 'pinch' && this.pinch) {
+      const [x, y] = this.local(e);
+      if (e.pointerId === this.pinch.b) {
+        this.p2x = x;
+        this.p2y = y;
+      } else if (e.pointerId === this.pointerId) {
+        this.lastX = x;
+        this.lastY = y;
+      } else return;
+      this.pinchMove();
+      return;
+    }
     if (e.pointerId !== this.pointerId) return;
     const [x, y] = this.local(e);
     const t = now();
@@ -914,12 +1486,29 @@ export class Game {
         break;
       }
       case 'drag': {
-        const [cx, cy] = this.toCell(x, y);
-        for (const id of this.groups.get(this.dragGroup)!) {
-          const p = this.pieces[id];
-          p.x = cx + p.dx;
-          p.y = cy + p.dy;
+        this.moveDragged(x, y);
+        if (y < this.trayTop() - 80) this.dragHigh = true;
+        break;
+      }
+      case 'empty':
+      case 'tapPlace': {
+        // one finger on the empty board of a zoomed puzzle: pan (at fit, a tap still places)
+        if (this.moved > 12 && this.zoom > 1.01) {
+          this.mode = 'pan';
+          this.panBX = this.viewX;
+          this.panBY = this.viewY;
+          this.panVX = this.panVY = 0;
+          this.setView(this.zoom, this.panBX + x - this.downX, this.panBY + y - this.downY);
         }
+        break;
+      }
+      case 'pan': {
+        const bx = this.viewX;
+        const by = this.viewY;
+        this.setView(this.zoom, this.panBX + x - this.downX, this.panBY + y - this.downY);
+        const dt = Math.max(1, t - this.lastT);
+        this.panVX = ((this.viewX - bx) / dt) * 0.7 + this.panVX * 0.3;
+        this.panVY = ((this.viewY - by) / dt) * 0.7 + this.panVY * 0.3;
         break;
       }
     }
@@ -948,9 +1537,15 @@ export class Game {
     this.startDrag(gid, x, y, true);
     sfx.pickup();
     this.firstMove();
+    // zoomed in: bake this piece sharp at the zoomed size right away
+    if (this.zoom > 1.02) this.planBake([id]);
   }
 
   private onUp = (e: PointerEvent) => {
+    if (this.mode === 'pinch' && this.pinch && (e.pointerId === this.pinch.b || e.pointerId === this.pointerId)) {
+      this.endPinch(e.pointerId);
+      return;
+    }
     if (e.pointerId !== this.pointerId) return;
     const [x, y] = this.local(e);
     const tap = this.moved < 12;
@@ -976,15 +1571,46 @@ export class Game {
         if (tap && this.selected !== null && !this.dragFromTray) {
           this.placeSelected(x, y);
         } else this.drop(this.dragGroup, x, y);
+        this.lastTapT = 0;
         break;
       case 'tapPlace':
         if (tap && this.selected !== null) this.placeSelected(x, y);
+        this.lastTapT = 0;
+        break;
+      case 'empty':
+        if (tap) {
+          const t = now();
+          if (t - this.lastTapT < 400 && Math.hypot(x - this.lastTapX, y - this.lastTapY) < 44) {
+            this.lastTapT = 0;
+            this.toggleZoom(x, y);
+          } else {
+            this.lastTapT = t;
+            this.lastTapX = x;
+            this.lastTapY = y;
+          }
+        }
+        break;
+      case 'pan':
+        // let it glide on a little when flicked
+        if (now() - this.lastT > 60) this.panVX = this.panVY = 0;
+        else {
+          const v = Math.hypot(this.panVX, this.panVY);
+          if (v < 0.15) this.panVX = this.panVY = 0;
+          else if (v > 3) {
+            this.panVX *= 3 / v;
+            this.panVY *= 3 / v;
+          }
+        }
         break;
     }
     this.endPointer();
   };
 
   private onCancel = (e: PointerEvent) => {
+    if (this.mode === 'pinch' && this.pinch && (e.pointerId === this.pinch.b || e.pointerId === this.pointerId)) {
+      this.endPinch(e.pointerId);
+      return;
+    }
     if (e.pointerId !== this.pointerId) return;
     this.lastX = this.local(e)[0];
     this.lastY = this.local(e)[1];
@@ -992,7 +1618,7 @@ export class Game {
   };
 
   private onLost = (e: PointerEvent) => {
-    if (e.pointerId === this.pointerId) this.onCancel(e);
+    if (e.pointerId === this.pointerId || (this.pinch && e.pointerId === this.pinch.b)) this.onCancel(e);
   };
 
   /** Page hidden / window blurred: the finger is gone even if iOS never told us. */
@@ -1008,6 +1634,7 @@ export class Game {
       else this.clampGroup(this.dragGroup, true);
     }
     this.trayVel = 0;
+    this.panVX = this.panVY = 0;
     this.endPointer();
   }
 
@@ -1018,6 +1645,15 @@ export class Game {
       } catch {
         /* ignore */
       }
+    }
+    if (this.pinch) {
+      try {
+        this.canvas.releasePointerCapture(this.pinch.b);
+      } catch {
+        /* ignore */
+      }
+      this.pinch = null;
+      this.viewChanged();
     }
     clearTimeout(this.holdTimer);
     this.liftId = -1;
@@ -1167,10 +1803,22 @@ export class Game {
 
   private startCelebration() {
     if (this.mode !== 'none') this.resetPointer();
+    // zoom back to fit first: the board glides from where it is now to its celebration place
+    this.celebFrom = { x: this.boardX, y: this.boardY, w: this.boardW, h: this.boardH };
+    this.anim = null;
+    this.panVX = this.panVY = 0;
+    this.zoom = 1;
+    this.viewX = this.home.x;
+    this.viewY = this.home.y;
+    clearTimeout(this.settleTimer);
+    this.bakeQueue = [];
+    clearTimeout(this.bakeTimer);
     this.celebT0 = now();
+    this.freeLockView();
+    this.reportZoom();
     this.setSelected(null);
     this.hintId = null;
-    this.paintBg(false);
+    this.paintBg();
     this.opts.onCelebrate?.();
     setTimeout(() => {
       if (!this.destroyed) sfx.complete();
@@ -1223,17 +1871,24 @@ export class Game {
     if (this.celebT0) {
       const k = clamp((t - this.celebT0 - 250) / 950, 0, 1);
       const e = k < 0.5 ? 4 * k * k * k : 1 - Math.pow(-2 * k + 2, 3) / 2;
-      const a = this.home;
+      const a = this.celebFrom ?? this.home;
       const b = this.celebRect();
       this.setBoard({ x: a.x + (b.x - a.x) * e, y: a.y + (b.y - a.y) * e, w: a.w + (b.w - a.w) * e, h: a.h + (b.h - a.h) * e });
       if (k < 1) busy = true;
     }
+    // zoom glide, pan fling, edge scrolling while dragging
+    if (this.stepView(t, dt)) busy = true;
     const cp = this.cellPx;
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.globalAlpha = 1;
     ctx.globalCompositeOperation = 'source-over';
     ctx.drawImage(this.bg, 0, 0);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    if (!this.celebT0) {
+      // the board bed, at the view's zoom
+      const M = RECESS_M * this.zoom;
+      ctx.drawImage(this.recess, this.boardX - M, this.boardY - M, this.boardW + 2 * M, this.boardH + 2 * M);
+    }
 
     // tray scrolling physics
     if (this.mode !== 'scroll') {
@@ -1252,7 +1907,7 @@ export class Game {
     }
 
     // locked layer
-    ctx.drawImage(this.lock, this.boardX, this.boardY, this.boardW, this.boardH);
+    this.drawLocked();
 
     // celebration: seams fade, sweep, frame
     const ct = this.celebT0 ? (t - this.celebT0) / 1000 : -1;
@@ -1283,7 +1938,7 @@ export class Game {
       if (still.length) busy = true;
       else {
         // painted into the lock layer just now; draw it again so this frame is right
-        ctx.drawImage(this.lock, this.boardX, this.boardY, this.boardW, this.boardH);
+        this.drawLocked();
       }
     }
 
@@ -1339,6 +1994,8 @@ export class Game {
     const k = this.cellPx * scale;
     const sx = this.boardX + x * this.cellPx;
     const sy = this.boardY + y * this.cellPx;
+    // off-screen (zoomed in): skip
+    if (sx > this.W + 30 || sy > this.H + 30 || sx + p.g.bw * k < -30 || sy + p.g.bh * k < -30) return;
     if (!noShadow) {
       const pad = s.shadowPad * k;
       ctx.drawImage(s.shadow, sx - pad + shx, sy - pad + shy, p.g.bw * k + 2 * pad, p.g.bh * k + 2 * pad);
@@ -1355,7 +2012,7 @@ export class Game {
     const dpr = this.dpr;
     const k = this.cellPx * dpr;
     let hc = this.hintCache;
-    if (!hc || hc.id !== g.id || Math.abs(hc.cell - k) > 0.5) {
+    if (!hc || hc.id !== g.id || Math.abs(hc.cell - k) > 0.15 * k || (!this.anim && !this.pinch && Math.abs(hc.cell - k) > 0.5)) {
       const m = Math.ceil(8 * dpr); // room for the outer stroke
       const c = hc?.c ?? document.createElement('canvas');
       c.width = Math.ceil(g.bw * k) + 2 * m;
@@ -1413,7 +2070,9 @@ export class Game {
     ctx.save();
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.globalAlpha = a;
-    ctx.drawImage(hc.c, Math.round(this.boardX * dpr + hc.x), Math.round(this.boardY * dpr + hc.y));
+    const r = k / hc.cell;
+    if (Math.abs(r - 1) < 1e-3) ctx.drawImage(hc.c, Math.round(this.boardX * dpr + hc.x), Math.round(this.boardY * dpr + hc.y));
+    else ctx.drawImage(hc.c, this.boardX * dpr + hc.x * r, this.boardY * dpr + hc.y * r, hc.c.width * r, hc.c.height * r);
     ctx.restore();
   }
 
@@ -1761,7 +2420,19 @@ export class Game {
       left: this.piecesLeft(),
       groups: [...this.groups.values()].map((m) => m.slice()),
       states: this.pieces.map((p) => p.state),
+      zoom: this.zoom,
+      maxZoom: this.maxZoom(),
+      view: { x: this.viewX, y: this.viewY },
+      bakeQueue: this.bakeQueue.length,
+      mem: this.memory(),
+      lv: this.lvRect ? { ...this.lvRect, w: this.lv.width, h: this.lv.height } : null,
+      spriteScale: this.spriteScale.slice(),
     };
+  }
+
+  /** Dev hook: the current board zoom (1 = fit). */
+  _zoom() {
+    return this.zoom;
   }
 
   /** Screen (CSS px) centre of a piece in the tray, scrolling it into view first. */

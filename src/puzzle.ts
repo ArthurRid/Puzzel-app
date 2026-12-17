@@ -267,8 +267,19 @@ export class Baker {
     }
   }
 
-  /** Bake one sprite. `reuse` (old sprite) is recycled to save allocations. */
-  bakePiece(geom: PuzzleGeom, p: PieceGeom, image: BakeImage, crop: Crop, scale: number, reuse?: Sprite): Sprite {
+  /**
+   * Bake one sprite. `reuse` (old sprite) is recycled to save allocations. With `keepShadow` the
+   * reused sprite's shadow is kept as it is (soft anyway; saves the blur and memory when zooming).
+   */
+  bakePiece(
+    geom: PuzzleGeom,
+    p: PieceGeom,
+    image: BakeImage,
+    crop: Crop,
+    scale: number,
+    reuse?: Sprite,
+    keepShadow = false,
+  ): Sprite {
     const W = Math.ceil(p.bw * scale);
     const H = Math.ceil(p.bh * scale);
     const toPx = (ctx: CanvasRenderingContext2D) => ctx.setTransform(scale, 0, 0, scale, -p.bx * scale, -p.by * scale);
@@ -341,6 +352,8 @@ export class Baker {
     rim('rgba(255,250,240,0.14)', d * 2.2);
     rim('rgba(255,250,240,0.32)', d);
     g.globalCompositeOperation = 'source-over';
+
+    if (keepShadow && reuse) return { canvas, shadow: reuse.shadow, shadowPad: reuse.shadowPad };
 
     // --- shadow sprite (half resolution, blurred once here)
     const half = 0.5;

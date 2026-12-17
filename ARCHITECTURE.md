@@ -43,6 +43,8 @@ export interface GameOptions {
   onEdgeFilterChange?(on: boolean): void;     // game changed the filter itself (e.g. hint) -> UI syncs the Randjes button
   onProgress?(placed: number, total: number): void; // after every lock and once at start
   onFirstMove?(): void;                       // first piece pulled out of the tray -> UI hides the first-time coach line
+  // added in round 3 (optional):
+  onZoomChange?(zoom: number): void;          // board zoom settled at a new value (1 = fit) -> UI may show a "Passend" button while zoom > 1
 }
 export class Game {
   constructor(stage: HTMLElement, opts: GameOptions); // creates and owns a <canvas> filling `stage`
@@ -50,6 +52,8 @@ export class Game {
   setEdgeFilter(on: boolean): void;// tray shows only border pieces (+ the special piece)
   hint(): void;                    // pulse the home spot of the selected tray piece (or a random tray piece, which gets selected)
   tidy(): void;                    // all loose (not locked) pieces go back into the tray
+  zoomTo(scale: number): void;     // animate the board zoom (1 = fit .. a cell of ~110 CSS px), keeping the middle in place
+  resetZoom(): void;               // animate back to fit (same as zoomTo(1))
   piecesLeft(): number;
   destroy(): void;                 // remove listeners, free canvases (set width/height = 0)
 }
@@ -57,7 +61,9 @@ export function cropFor(image: PuzzleImage, cols: number, rows: number): { sx: n
 export function gridFor(count: number, aspect: number): { cols: number; rows: number }; // aspect = w/h; cols*rows ≈ count, cells ≈ square, min 4x4
 export function previewLines(ctx: CanvasRenderingContext2D, cols: number, rows: number, w: number, h: number, seed: number): void; // draws faint cut lines (for the picker preview)
 ```
-The Game listens to its own `resize` (ResizeObserver on stage) and re-lays out.
+The Game listens to its own `resize` (ResizeObserver on stage) and re-lays out (keeping the zoom and the middle of the view).
+
+Board zoom & pan (play area only, never the tray): two-finger pinch zooms around the fingers and moves with them; one finger on the empty board pans when zoomed (at fit a tap still places the selected tray piece); double tap on the empty board toggles fit <-> a comfortable zoom (cell ~90 CSS px) centred on the tap. A second finger during a piece drag is still ignored (palm), unless both fingers landed on the play area within ~150 ms. Dragging a piece to the edge of the zoomed view scrolls along. Pan is limited to the fit play area (board + parking room). The celebration returns to fit. Zoomed sprites are re-baked sharp in time slices within a canvas-memory budget (dev builds log the estimate as `[zoom] ... canvas memory`). Dev hooks: `__g._zoom()`, `__g._info().zoom/mem`.
 
 ### `src/main.ts` (UI)
 Screens: home (photo picker + sample grid) → picker (preview with cut lines, swipe carousel of piece counts 16/36/64/100/144/225/400 with Dutch level labels, big Start) → "Even voorbereiden…" → game (toolbar + stage) → Gefeliciteerd overlay (Nog een keer / Andere foto).
