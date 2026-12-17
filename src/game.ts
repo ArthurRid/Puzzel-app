@@ -17,6 +17,8 @@ import {
   type Sprite,
 } from './puzzle';
 
+export { cropFor };
+
 export type PuzzleImage = HTMLCanvasElement | ImageBitmap; // max 2048px on the long side
 
 export interface GameOptions {
@@ -28,6 +30,11 @@ export interface GameOptions {
   onNearlyDone(): void;
   onCuteFound(name: string): void;
   onComplete(): void;
+  onCelebrate?(): void;
+  onSelectChange?(selected: boolean): void;
+  onEdgeFilterChange?(on: boolean): void;
+  onProgress?(placed: number, total: number): void;
+  onFirstMove?(): void;
 }
 
 type PState = 'tray' | 'loose' | 'locked';
@@ -62,7 +69,12 @@ interface Particle {
   color: string;
 }
 
-type Mode = 'none' | 'press' | 'scroll' | 'drag' | 'tapPlace';
+type Mode = 'none' | 'press' | 'scroll' | 'drag' | 'tapPlace' | 'btn';
+
+const TRAY_GAP = 14; // px between the visible outlines of tray neighbours
+const TRAY_EDGE = 22; // px before the first / after the last tray piece
+const HOLD_MS = 250; // rest this long on a tray piece and it lifts
+const BTN_R = 27; // "back to start" button radius (54 px)
 
 const GLIDE_MS = 140;
 const BG_TOP = '#f1e6d4';
@@ -120,8 +132,15 @@ export class Game {
   private boardW = 0;
   private boardH = 0;
   private cellPx = 1;
-  private trayScale = 0.6;
-  private spacing = 60;
+  /** board rect while playing (the celebration animates away from it) */
+  private home = { x: 0, y: 0, w: 1, h: 1 };
+  /** tray: px per cell, bottom safe area, slot centres (content px), content width */
+  private trayK = 64;
+  private safeB = 0;
+  private slotX: number[] = [];
+  private trayW = 0;
+  private trayDirty = true;
+  private btnA = 0;
   private trayScroll = 0;
   private trayVel = 0;
   private trayTarget: number | null = null;
@@ -139,6 +158,13 @@ export class Game {
   private lastT = 0;
   private moved = 0;
   private pressId = -1;
+  private downT = 0;
+  private holdTimer = 0;
+  private liftId = -1;
+  private liftT0 = 0;
+  /** tray piece under the finger when a press turned into a scroll (-1: none) */
+  private pressCand = -1;
+  private scrollOrigin = 0;
   private scrollStart = 0;
   private dragGroup = -1;
   private dragFromTray = false;
@@ -150,6 +176,8 @@ export class Game {
   private hintId: number | null = null;
   private hintT0 = 0;
   private nearlyFired = false;
+  private firstMoved = false;
+  private hintCache: { id: number; cell: number; c: HTMLCanvasElement; x: number; y: number } | null = null;
   private celebT0 = 0;
   private completeFired = false;
   private confetti: Particle[] = [];
@@ -159,6 +187,9 @@ export class Game {
   private dirty = false;
   private ro: ResizeObserver;
   private rebakeTimer = 0;
+  private bakeQueue: number[] = [];
+  private bakeTimer = 0;
+  private probe: HTMLDivElement | null = null;
   private destroyed = false;
 
   constructor(stage: HTMLElement, opts: GameOptions) {
@@ -208,12 +239,19 @@ export class Game {
     this.canvas.addEventListener('touchstart', this.prevent, { passive: false });
     this.canvas.addEventListener('touchmove', this.prevent, { passive: false });
     this.canvas.addEventListener('contextmenu', this.prevent);
+    // iOS sometimes swallows pointerup/pointercancel (app switch, notification, palm): never stay stuck
+    document.addEventListener('visibilitychange', this.onAway);
+    window.addEventListener('blur', this.onAway);
+    window.addEventListener('pagehide', this.onAway);
 
     this.ro = new ResizeObserver(() => this.onResize());
     this.ro.observe(stage);
 
     if (import.meta.env?.DEV) (window as any).__game = this;
     this.invalidate();
+    queueMicrotask(() => {
+      if (!this.destroyed) this.reportProgress();
+    });
   }
 
   // -------------------------------------------------------------------------
@@ -225,10 +263,13 @@ export class Game {
   }
 
   setEdgeFilter(on: boolean) {
+    if (on === this.edgeFilter) return;
     this.edgeFilter = on;
-    if (this.selected !== null && !this.visibleTray().includes(this.selected)) this.selected = null;
+    this.trayChanged();
+    if (this.selected !== null && !this.visibleTray().includes(this.selected)) this.setSelected(null);
     for (const id of this.tray) this.pieces[id].tx = null;
     this.trayScroll = clamp(this.trayScroll, 0, this.maxScroll());
+    this.trayTarget = null;
     this.invalidate();
   }
 
@@ -240,6 +281,7 @@ export class Game {
     else if (vis.length) id = vis[Math.floor(Math.random() * vis.length)];
     else if (this.tray.length) {
       this.setEdgeFilter(false);
+      this.opts.onEdgeFilterChange?.(false);
       id = this.tray[Math.floor(Math.random() * this.tray.length)];
     } else {
       const loose = this.pieces.filter((p) => p.state === 'loose');
@@ -247,7 +289,7 @@ export class Game {
     }
     if (id === null) return;
     if (this.pieces[id].state === 'tray') {
-      this.selected = id;
+      this.setSelected(id);
       const i = this.visibleTray().indexOf(id);
       this.trayTarget = clamp(this.trayContentX(i) - this.W / 2, 0, this.maxScroll());
       this.trayVel = 0;
@@ -271,6 +313,7 @@ export class Game {
       p.ox = p.oy = 0;
       this.tray.push(id);
     }
+    this.trayChanged();
     this.z = [];
     this.groups.clear();
     sfx.plop();
@@ -288,6 +331,16 @@ export class Game {
     this.destroyed = true;
     cancelAnimationFrame(this.raf);
     clearTimeout(this.rebakeTimer);
+    clearTimeout(this.bakeTimer);
+    clearTimeout(this.holdTimer);
+    this.bakeQueue = [];
+    document.removeEventListener('visibilitychange', this.onAway);
+    window.removeEventListener('blur', this.onAway);
+    window.removeEventListener('pagehide', this.onAway);
+    this.probe?.remove();
+    this.probe = null;
+    if (this.hintCache) this.hintCache.c.width = this.hintCache.c.height = 0;
+    this.hintCache = null;
     this.ro.disconnect();
     this.canvas.removeEventListener('pointerdown', this.onDown);
     this.canvas.removeEventListener('pointermove', this.onMove);
@@ -314,19 +367,37 @@ export class Game {
     if (this.destroyed) return;
     const w = this.stage.clientWidth;
     const h = this.stage.clientHeight;
-    if (w === this.W && h === this.H && this.dpr === (window.devicePixelRatio || 1)) return;
+    if (w === this.W && h === this.H && this.dpr === Math.min(3, window.devicePixelRatio || 1)) return;
     this.layout();
     this.repaintLocked();
-    this.invalidate();
+    // draw right now: the canvas was just cleared by the resize, never show a blank frame
+    this.dirty = false;
+    if (this.draw(now(), 16)) this.invalidate();
     clearTimeout(this.rebakeTimer);
-    this.rebakeTimer = window.setTimeout(() => {
-      if (this.destroyed) return;
-      const s = this.targetScale();
-      if (Math.abs(s - this.bakedScale) / this.bakedScale > 0.01) {
-        this.bake();
-        this.invalidate();
-      }
-    }, 150);
+    this.rebakeTimer = window.setTimeout(() => this.startRebake(), 120);
+  }
+
+  /** Bottom safe area (home indicator) that overlaps the stage, in CSS px. */
+  private safeBottom() {
+    if (!this.probe) {
+      const d = document.createElement('div');
+      d.setAttribute('aria-hidden', 'true');
+      Object.assign(d.style, {
+        position: 'fixed',
+        left: '0',
+        bottom: '0',
+        width: '1px',
+        visibility: 'hidden',
+        pointerEvents: 'none',
+        height: 'var(--sab, env(safe-area-inset-bottom, 0px))',
+      } as Partial<CSSStyleDeclaration>);
+      document.body.appendChild(d);
+      this.probe = d;
+    }
+    const sab = this.probe.getBoundingClientRect().height || 0;
+    if (!sab) return 0;
+    const below = Math.max(0, window.innerHeight - this.stage.getBoundingClientRect().bottom);
+    return Math.max(0, Math.round(sab - below));
   }
 
   private layout() {
@@ -337,27 +408,67 @@ export class Game {
     this.dpr = Math.min(3, window.devicePixelRatio || 1);
     this.canvas.width = Math.round(W * this.dpr);
     this.canvas.height = Math.round(H * this.dpr);
-    this.trayH = Math.round(Math.min(H * 0.35, Math.max(120, H * 0.18)));
+
+    // tray: big enough for 64-84 px pieces (body), above the home indicator
+    this.safeB = this.safeBottom();
+    let visH = 1;
+    for (const p of this.geom.pieces) if (!p.isSpecial) visH = Math.max(visH, p.vy1 - p.vy0);
+    this.trayK = clamp(Math.round(Math.min(W, H) * 0.09), 64, 84);
+    const inner = Math.round(this.trayK * visH + 22);
+    this.trayH = Math.min(Math.round(H * 0.4), inner + this.safeB);
+    if (this.trayH < inner + this.safeB) this.trayK = Math.max(40, (this.trayH - this.safeB - 22) / visH);
     this.playH = H - this.trayH;
+
+    // board: ~91% of the play area in the tight direction, parking room on the long side
     const { cols, rows } = this.geom;
     const aspect = cols / rows;
-    const maxW = W * 0.82;
-    const maxH = this.playH * 0.82;
-    const bw = Math.min(maxW, maxH * aspect);
-    this.boardW = bw;
-    this.boardH = bw / aspect;
-    this.boardX = (W - this.boardW) / 2;
-    this.boardY = (this.playH - this.boardH) / 2;
-    this.cellPx = this.boardW / cols;
-    const pieceH = (1 + 2 * PAD) * this.cellPx;
-    const wanted = Math.min(this.trayH - 24, Math.max(pieceH * 0.8, 100));
-    this.trayScale = wanted / pieceH;
-    this.spacing = 0.8 * (1 + 2 * PAD) * this.cellPx * this.trayScale;
+    let bw = Math.min(W * 0.91, this.playH * 0.91 * aspect);
+    let bh = bw / aspect;
+    // keep parking room on the long side: about 1.4 pieces, at most 30% of that side
+    const longW = W - bw >= this.playH - bh;
+    for (let i = 0; i < 30; i++) {
+      const L = longW ? W : this.playH;
+      const room = L - (longW ? bw : bh);
+      const need = Math.min(0.3 * L, 1.4 * (bw / cols) * 2);
+      if (room >= need) break;
+      bw *= 0.97;
+      bh *= 0.97;
+    }
+    this.home = { x: (W - bw) / 2, y: (this.playH - bh) / 2, w: bw, h: bh };
+    this.setBoard(this.home);
     this.trayScroll = clamp(this.trayScroll, 0, this.maxScroll());
+    this.trayChanged();
     for (const id of this.tray) this.pieces[id].tx = null;
 
-    // background + board (cached)
-    const dpr = this.dpr;
+    this.paintBg(!this.celebT0);
+
+    // locked layer
+    this.lock.width = Math.max(1, Math.round(this.boardW * this.dpr));
+    this.lock.height = Math.max(1, Math.round(this.boardH * this.dpr));
+
+    // keep loose pieces reachable
+    for (const gid of this.groups.keys()) this.clampGroup(gid, false);
+  }
+
+  private setBoard(r: { x: number; y: number; w: number; h: number }) {
+    this.boardX = r.x;
+    this.boardY = r.y;
+    this.boardW = r.w;
+    this.boardH = r.h;
+    this.cellPx = r.w / this.geom.cols;
+  }
+
+  /** Board rect for the celebration: centred on the whole stage, as large as fits with the frame. */
+  private celebRect() {
+    const aspect = this.geom.cols / this.geom.rows;
+    const w = Math.min(this.W * 0.86, this.H * 0.84 * aspect);
+    const h = w / aspect;
+    return { x: (this.W - w) / 2, y: (this.H - h) / 2, w, h };
+  }
+
+  /** Background gradient (+ the recessed board while playing), cached in `bg`. */
+  private paintBg(withBoard: boolean) {
+    const { W, H, dpr } = this;
     this.bg.width = this.canvas.width;
     this.bg.height = this.canvas.height;
     const b = this.bg.getContext('2d')!;
@@ -368,13 +479,14 @@ export class Game {
     b.fillStyle = grad;
     b.fillRect(0, 0, W, H);
     // soft vignette
-    const vg = b.createRadialGradient(W / 2, this.playH / 2, Math.min(W, H) * 0.3, W / 2, this.playH / 2, Math.max(W, H) * 0.8);
+    const cy = withBoard ? this.playH / 2 : H / 2;
+    const vg = b.createRadialGradient(W / 2, cy, Math.min(W, H) * 0.3, W / 2, cy, Math.max(W, H) * 0.8);
     vg.addColorStop(0, 'rgba(255,250,240,0.35)');
     vg.addColorStop(1, 'rgba(120,80,40,0.10)');
     b.fillStyle = vg;
     b.fillRect(0, 0, W, H);
-    // board
-    const { boardX: x, boardY: y, boardW: w, boardH: h } = this;
+    if (!withBoard) return;
+    const { x, y, w, h } = this.home;
     b.save();
     b.shadowColor = 'rgba(255,255,255,0.7)';
     b.shadowOffsetY = 1.5;
@@ -394,13 +506,6 @@ export class Game {
     roundRect(b, x - 10, y - 10, w + 20, h + 20, 14);
     b.stroke();
     b.restore();
-
-    // locked layer
-    this.lock.width = Math.max(1, Math.round(this.boardW * dpr));
-    this.lock.height = Math.max(1, Math.round(this.boardH * dpr));
-
-    // keep loose pieces reachable
-    for (const gid of this.groups.keys()) this.clampGroup(gid, false);
   }
 
   private targetScale() {
@@ -410,10 +515,42 @@ export class Game {
   private bake() {
     const scale = this.targetScale();
     this.bakedScale = scale;
+    this.bakeQueue = [];
     const old = this.sprites;
     this.sprites = this.geom.pieces.map((p, i) => this.baker.bakePiece(this.geom, p, this.opts.image, this.crop, scale, old[i]));
     this.repaintLocked();
   }
+
+  /**
+   * Re-bake at the new size in small time slices so a rotation never freezes the screen.
+   * Old sprites keep being drawn (scaled) until their turn; visible tray and loose pieces go first.
+   */
+  private startRebake() {
+    if (this.destroyed || this.celebT0) return;
+    const s = this.targetScale();
+    if (Math.abs(s - this.bakedScale) / this.bakedScale <= 0.01 && !this.bakeQueue.length) return;
+    this.bakedScale = s;
+    const first = new Set<number>([...this.z, ...this.visibleTray().slice(0, 30)]);
+    const rest = this.pieces.map((p) => p.g.id).filter((id) => !first.has(id));
+    this.bakeQueue = [...first, ...rest];
+    clearTimeout(this.bakeTimer);
+    this.pumpBake();
+  }
+
+  private pumpBake = () => {
+    if (this.destroyed) return;
+    const t0 = now();
+    const s = this.bakedScale;
+    let any = false;
+    while (this.bakeQueue.length && now() - t0 < 7) {
+      const id = this.bakeQueue.shift()!;
+      this.sprites[id] = this.baker.bakePiece(this.geom, this.geom.pieces[id], this.opts.image, this.crop, s, this.sprites[id]);
+      any = true;
+    }
+    if (this.bakeQueue.length) this.bakeTimer = window.setTimeout(this.pumpBake, 0);
+    else this.repaintLocked();
+    if (any) this.invalidate();
+  };
 
   private repaintLocked() {
     const c = this.lock.getContext('2d')!;
@@ -444,45 +581,104 @@ export class Game {
     return this.tray.filter((id) => this.pieces[id].g.isBorder || this.pieces[id].g.isSpecial);
   }
 
+  private trayChanged() {
+    this.trayDirty = true;
+  }
+
+  /** Slots sized by each piece's visible width, so neighbouring tabs never overlap. */
+  private ensureSlots() {
+    if (!this.trayDirty) return;
+    this.trayDirty = false;
+    const vis = this.visibleTray();
+    const k = this.trayK;
+    let x = TRAY_EDGE;
+    this.slotX = new Array(vis.length);
+    for (let i = 0; i < vis.length; i++) {
+      const g = this.pieces[vis[i]].g;
+      const w = (g.vx1 - g.vx0) * k;
+      this.slotX[i] = x + w / 2;
+      x += w + TRAY_GAP;
+    }
+    this.trayW = x - TRAY_GAP + TRAY_EDGE;
+  }
+
   private trayTop() {
     let off = 0;
     if (this.celebT0) off = easeOut(clamp((now() - this.celebT0) / 500, 0, 1)) * (this.trayH + 20);
     return this.H - this.trayH + off;
   }
 
+  /** y of the middle of the tray's usable band (above the home indicator) */
+  private trayMid() {
+    return this.trayTop() + (this.trayH - this.safeB) / 2;
+  }
+
+  /** content x of the visible centre of the i-th visible tray piece */
   private trayContentX(i: number) {
-    return 20 + i * this.spacing + this.spacing / 2;
+    this.ensureSlots();
+    return this.slotX[i] ?? TRAY_EDGE;
   }
 
   private maxScroll() {
-    const n = this.visibleTray().length;
-    return Math.max(0, 40 + n * this.spacing - this.W);
+    this.ensureSlots();
+    return Math.max(0, this.trayW - this.W);
+  }
+
+  private setSelected(id: number | null) {
+    const was = this.selected !== null;
+    this.selected = id;
+    if (was !== (id !== null)) this.opts.onSelectChange?.(id !== null);
+  }
+
+  private reportProgress() {
+    let placed = 0;
+    for (const p of this.pieces) if (p.state === 'locked') placed++;
+    this.opts.onProgress?.(placed, this.pieces.length);
+  }
+
+  private firstMove() {
+    if (this.firstMoved) return;
+    this.firstMoved = true;
+    this.opts.onFirstMove?.();
   }
 
   /** index into visibleTray under x, or -1 */
   private trayHitIndex(x: number) {
     const vis = this.visibleTray();
+    this.ensureSlots();
     const cx = x + this.trayScroll;
     let best = -1;
     let bd = Infinity;
     for (let i = 0; i < vis.length; i++) {
       const p = this.pieces[vis[i]];
-      const px = p.tx ?? this.trayContentX(i);
-      const d = Math.abs(px - cx);
+      const px = p.tx ?? this.slotX[i];
+      const half = ((p.g.vx1 - p.g.vx0) * this.trayK + TRAY_GAP) / 2;
+      const d = Math.abs(px - cx) - half;
       if (d < bd) {
         bd = d;
         best = i;
       }
     }
-    return bd <= this.spacing * 0.6 ? best : -1;
+    return bd <= 2 ? best : -1;
   }
 
   private trayInsertIndex(x: number) {
     const vis = this.visibleTray();
-    const i = clamp(Math.round((x + this.trayScroll - 20) / this.spacing), 0, vis.length);
+    this.ensureSlots();
+    const cx = x + this.trayScroll;
+    let i = 0;
+    while (i < vis.length && this.slotX[i] < cx) i++;
     // map to an index into the full tray list
     if (i >= vis.length) return this.tray.length;
     return this.tray.indexOf(vis[i]);
+  }
+
+  private btnHit(x: number, y: number) {
+    return this.btnA > 0.5 && Math.hypot(x - this.btnCX(), y - this.trayMid()) < BTN_R + 10;
+  }
+
+  private btnCX() {
+    return 14 + BTN_R;
   }
 
   // -------------------------------------------------------------------------
@@ -595,7 +791,12 @@ export class Game {
   }
 
   private onDown = (e: PointerEvent) => {
-    if (this.pointerId !== null || this.celebT0 || this.preview) return;
+    if (this.pointerId !== null) {
+      // a new primary pointer while one is "active" means we missed its pointerup: drop the stale one
+      if (e.isPrimary && e.pointerId !== this.pointerId) this.resetPointer();
+      else return;
+    }
+    if (this.celebT0 || this.preview) return;
     if (e.button !== undefined && e.button > 0) return;
     this.pointerId = e.pointerId;
     try {
@@ -606,15 +807,29 @@ export class Game {
     const [x, y] = this.local(e);
     this.downX = this.lastX = x;
     this.downY = this.lastY = y;
-    this.lastT = now();
+    this.downT = this.lastT = now();
     this.moved = 0;
     this.trayVel = 0;
     this.trayTarget = null;
+    this.pressCand = -1;
+    this.liftId = -1;
     if (y >= this.trayTop()) {
-      const i = this.trayHitIndex(x);
-      if (i >= 0) {
+      const i = this.btnHit(x, y) ? -2 : this.trayHitIndex(x);
+      this.scrollOrigin = this.trayScroll;
+      if (i === -2) {
+        this.mode = 'btn';
+      } else if (i >= 0) {
         this.mode = 'press';
         this.pressId = this.visibleTray()[i];
+        const pid = this.pressId;
+        clearTimeout(this.holdTimer);
+        this.holdTimer = window.setTimeout(() => {
+          if (this.mode === 'press' && this.pressId === pid && this.moved < 10) {
+            this.liftId = pid;
+            this.liftT0 = now();
+            this.invalidate();
+          }
+        }, HOLD_MS);
       } else {
         this.mode = 'scroll';
         this.scrollStart = this.trayScroll;
@@ -657,19 +872,45 @@ export class Game {
     switch (this.mode) {
       case 'press': {
         const dx = x - this.downX;
-        const dy = y - this.downY;
-        if (-dy > 15 && Math.abs(dy) > Math.abs(dx)) this.pullOut(this.pressId, x, y);
-        else if (Math.abs(dx) > 10) {
+        const up = this.downY - y; // > 0: towards the board
+        const ax = Math.abs(dx);
+        if (this.liftId === this.pressId && this.moved > 6) {
+          // she rested on the piece first: any direction takes it out
+          this.pullOut(this.pressId, x, y);
+        } else if (up > 12 && ax < 2.1 * up) {
+          // upwards, steeper than ~25 degrees from horizontal
+          this.pullOut(this.pressId, x, y);
+        } else if (ax > 12 && ax >= 2.1 * Math.max(0, up)) {
+          // clearly sideways: scroll the tray (remember the piece, she may still turn upwards)
+          clearTimeout(this.holdTimer);
+          this.pressCand = this.pressId;
           this.mode = 'scroll';
           this.scrollStart = this.trayScroll + dx;
         }
         break;
       }
       case 'scroll': {
-        const ns = clamp(this.scrollStart - (x - this.downX), 0, this.maxScroll());
+        const ddx = x - this.downX;
+        const up = this.downY - y;
+        if (
+          this.pressCand >= 0 &&
+          t - this.downT < 800 &&
+          Math.abs(ddx) < 36 &&
+          up > 22 &&
+          up > 0.8 * Math.abs(ddx) &&
+          this.pieces[this.pressCand].state === 'tray'
+        ) {
+          // started sideways but turned up sharply before any real scrolling: take the piece after all
+          this.trayScroll = clamp(this.scrollOrigin, 0, this.maxScroll());
+          this.trayVel = 0;
+          this.pullOut(this.pressCand, x, y);
+          break;
+        }
+        const ns = clamp(this.scrollStart - ddx, 0, this.maxScroll());
         const dt = Math.max(1, t - this.lastT);
         this.trayVel = ((ns - this.trayScroll) / dt) * 0.7 + this.trayVel * 0.3;
         this.trayScroll = ns;
+        if (Math.abs(ddx) >= 36) this.pressCand = -1;
         break;
       }
       case 'drag': {
@@ -689,9 +930,13 @@ export class Game {
   };
 
   private pullOut(id: number, x: number, y: number) {
+    clearTimeout(this.holdTimer);
+    this.liftId = -1;
+    this.pressCand = -1;
     const p = this.pieces[id];
     this.tray = this.tray.filter((t) => t !== id);
-    if (this.selected === id) this.selected = null;
+    this.trayChanged();
+    if (this.selected === id) this.setSelected(null);
     p.state = 'loose';
     p.tx = null;
     const [cx, cy] = this.toCell(x, y);
@@ -702,6 +947,7 @@ export class Game {
     this.z.push(id);
     this.startDrag(gid, x, y, true);
     sfx.pickup();
+    this.firstMove();
   }
 
   private onUp = (e: PointerEvent) => {
@@ -711,12 +957,19 @@ export class Game {
     switch (this.mode) {
       case 'press':
         if (tap) {
-          this.selected = this.selected === this.pressId ? null : this.pressId;
+          this.setSelected(this.selected === this.pressId ? null : this.pressId);
+          sfx.tick();
+        }
+        break;
+      case 'btn':
+        if (tap) {
+          this.trayTarget = 0;
+          this.trayVel = 0;
           sfx.tick();
         }
         break;
       case 'scroll':
-        if (tap && this.selected !== null) this.selected = null;
+        if (tap && this.selected !== null) this.setSelected(null);
         if (now() - this.lastT > 80) this.trayVel = 0;
         break;
       case 'drag':
@@ -733,18 +986,30 @@ export class Game {
 
   private onCancel = (e: PointerEvent) => {
     if (e.pointerId !== this.pointerId) return;
-    if (this.mode === 'drag') {
-      const [, y] = this.local(e);
-      if (this.dragFromTray && y >= this.trayTop()) this.toTray(this.dragGroup, this.lastX);
-      else this.clampGroup(this.dragGroup, true);
-    }
-    this.trayVel = 0;
-    this.endPointer();
+    this.lastX = this.local(e)[0];
+    this.lastY = this.local(e)[1];
+    this.resetPointer();
   };
 
   private onLost = (e: PointerEvent) => {
     if (e.pointerId === this.pointerId) this.onCancel(e);
   };
+
+  /** Page hidden / window blurred: the finger is gone even if iOS never told us. */
+  private onAway = () => {
+    this.resetPointer();
+  };
+
+  /** Abandon the active pointer safely: a dragged group stays where it was (or returns to the tray). */
+  private resetPointer() {
+    if (this.pointerId === null) return;
+    if (this.mode === 'drag' && this.groups.has(this.dragGroup)) {
+      if (this.dragFromTray && this.lastY >= this.trayTop()) this.toTray(this.dragGroup, this.lastX);
+      else this.clampGroup(this.dragGroup, true);
+    }
+    this.trayVel = 0;
+    this.endPointer();
+  }
 
   private endPointer() {
     if (this.pointerId !== null) {
@@ -754,6 +1019,9 @@ export class Game {
         /* ignore */
       }
     }
+    clearTimeout(this.holdTimer);
+    this.liftId = -1;
+    this.pressCand = -1;
     this.pointerId = null;
     this.mode = 'none';
     this.dragGroup = -1;
@@ -768,9 +1036,10 @@ export class Game {
     const i = vis.indexOf(id);
     // glide from its tray spot
     const fromX = i >= 0 ? (p.tx ?? this.trayContentX(i)) - this.trayScroll : x;
-    const fromY = this.trayTop() + this.trayH / 2;
+    const fromY = this.trayMid();
     this.tray = this.tray.filter((t) => t !== id);
-    this.selected = null;
+    this.trayChanged();
+    this.setSelected(null);
     p.state = 'loose';
     p.tx = null;
     const [fx, fy] = this.toCell(fromX, fromY);
@@ -783,6 +1052,7 @@ export class Game {
     const gid = this.newGroup([id]);
     this.z.push(id);
     sfx.pickup();
+    this.firstMove();
     this.settle(gid);
   }
 
@@ -799,6 +1069,7 @@ export class Game {
       p.tx = x + this.trayScroll;
       this.tray.splice(at++, 0, id);
     }
+    this.trayChanged();
     this.groups.delete(gid);
     sfx.plop();
   }
@@ -883,7 +1154,8 @@ export class Game {
 
   private afterLock() {
     const left = this.piecesLeft();
-    if (left === 3 && !this.nearlyFired) {
+    this.reportProgress();
+    if (left <= 3 && left > 0 && !this.nearlyFired) {
       this.nearlyFired = true;
       this.opts.onNearlyDone();
     }
@@ -894,13 +1166,16 @@ export class Game {
   // celebration
 
   private startCelebration() {
+    if (this.mode !== 'none') this.resetPointer();
     this.celebT0 = now();
-    this.selected = null;
+    this.setSelected(null);
     this.hintId = null;
+    this.paintBg(false);
+    this.opts.onCelebrate?.();
     setTimeout(() => {
       if (!this.destroyed) sfx.complete();
     }, 250);
-    const { boardX, boardY, boardW, boardH } = this;
+    const { x: boardX, y: boardY, w: boardW, h: boardH } = this.celebRect();
     for (let i = 0; i < 160; i++) {
       const fromTop = i < 90;
       const a = Math.random() * Math.PI * 2;
@@ -944,6 +1219,15 @@ export class Game {
     let busy = false;
     const ctx = this.ctx;
     const dpr = this.dpr;
+    // celebration: the board glides to the middle of the (now tray-less) stage and grows
+    if (this.celebT0) {
+      const k = clamp((t - this.celebT0 - 250) / 950, 0, 1);
+      const e = k < 0.5 ? 4 * k * k * k : 1 - Math.pow(-2 * k + 2, 3) / 2;
+      const a = this.home;
+      const b = this.celebRect();
+      this.setBoard({ x: a.x + (b.x - a.x) * e, y: a.y + (b.y - a.y) * e, w: a.w + (b.w - a.w) * e, h: a.h + (b.h - a.h) * e });
+      if (k < 1) busy = true;
+    }
     const cp = this.cellPx;
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.globalAlpha = 1;
@@ -1062,22 +1346,74 @@ export class Game {
     if (!shadowOnly) ctx.drawImage(s.canvas, sx, sy, p.g.bw * k, p.g.bh * k);
   }
 
+  /**
+   * Glowing outline of a piece's home spot. Rendered once into a small canvas so the cute
+   * cut-out (for the 4 block cells) stays open and the cute piece shows no inner seams.
+   */
   private drawOutline(g: PieceGeom, a: number) {
     const ctx = this.ctx;
     const dpr = this.dpr;
     const k = this.cellPx * dpr;
+    let hc = this.hintCache;
+    if (!hc || hc.id !== g.id || Math.abs(hc.cell - k) > 0.5) {
+      const m = Math.ceil(8 * dpr); // room for the outer stroke
+      const c = hc?.c ?? document.createElement('canvas');
+      c.width = Math.ceil(g.bw * k) + 2 * m;
+      c.height = Math.ceil(g.bh * k) + 2 * m;
+      const o = c.getContext('2d')!;
+      const base = () => o.setTransform(k, 0, 0, k, m - g.bx * k, m - g.by * k);
+      o.clearRect(0, 0, c.width, c.height);
+      o.lineJoin = 'round';
+      const strokes = (paths: Path2D[]) => {
+        o.lineWidth = 12 / this.cellPx;
+        o.strokeStyle = 'rgba(214,120,50,0.55)';
+        for (const p of paths) o.stroke(p);
+        o.lineWidth = 5 / this.cellPx;
+        o.strokeStyle = 'rgba(255,255,255,0.95)';
+        for (const p of paths) o.stroke(p);
+      };
+      base();
+      // outer outline: draw doubled strokes, then erase the inside -> only the outer half stays
+      strokes(g.paths);
+      o.globalCompositeOperation = 'destination-out';
+      o.fillStyle = '#000';
+      for (const p of g.paths) o.fill(p);
+      o.globalCompositeOperation = 'source-over';
+      if (g.cutout) {
+        // the cute hole's rim, kept only inside the piece and outside the hole
+        o.save();
+        for (const p of g.paths) o.clip(p);
+        strokes(g.cutout);
+        o.restore();
+        o.globalCompositeOperation = 'destination-out';
+        for (const p of g.cutout) o.fill(p);
+      }
+      // soft fill underneath the rims: rendered opaque (sub-paths may overlap), then faded as a whole
+      const f = document.createElement('canvas');
+      f.width = c.width;
+      f.height = c.height;
+      const fo = f.getContext('2d')!;
+      fo.setTransform(k, 0, 0, k, m - g.bx * k, m - g.by * k);
+      fo.fillStyle = 'rgb(255,214,140)';
+      for (const p of g.paths) fo.fill(p);
+      fo.globalCompositeOperation = 'destination-out';
+      fo.fillStyle = '#000';
+      if (g.cutout) for (const p of g.cutout) fo.fill(p);
+      fo.globalCompositeOperation = 'destination-in';
+      fo.setTransform(1, 0, 0, 1, 0, 0);
+      fo.fillStyle = 'rgba(0,0,0,0.45)';
+      fo.fillRect(0, 0, f.width, f.height);
+      o.setTransform(1, 0, 0, 1, 0, 0);
+      o.globalCompositeOperation = 'destination-over';
+      o.drawImage(f, 0, 0);
+      o.globalCompositeOperation = 'source-over';
+      f.width = f.height = 0;
+      hc = this.hintCache = { id: g.id, cell: k, c, x: g.bx * k - m, y: g.by * k - m };
+    }
     ctx.save();
-    ctx.setTransform(k, 0, 0, k, this.boardX * dpr, this.boardY * dpr);
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.globalAlpha = a;
-    ctx.fillStyle = 'rgba(255,214,140,0.45)';
-    for (const path of g.paths) ctx.fill(path);
-    ctx.lineJoin = 'round';
-    ctx.lineWidth = 6 / this.cellPx;
-    ctx.strokeStyle = 'rgba(214,120,50,0.55)';
-    for (const path of g.paths) ctx.stroke(path);
-    ctx.lineWidth = 2.5 / this.cellPx;
-    ctx.strokeStyle = 'rgba(255,255,255,0.95)';
-    for (const path of g.paths) ctx.stroke(path);
+    ctx.drawImage(hc.c, Math.round(this.boardX * dpr + hc.x), Math.round(this.boardY * dpr + hc.y));
     ctx.restore();
   }
 
@@ -1107,33 +1443,37 @@ export class Game {
     ctx.clip();
 
     const vis = this.visibleTray();
-    const ts = this.trayScale;
-    const cp = this.cellPx;
-    const cy = top + this.trayH / 2;
+    this.ensureSlots();
+    const k = this.trayK;
+    const cy = this.trayMid();
     const ease = Math.min(1, dt * 0.014);
+    const t = now();
+    let lifted: [PieceGeom, number, number] | null = null;
     for (let i = 0; i < vis.length; i++) {
       const p = this.pieces[vis[i]];
-      const target = this.trayContentX(i);
+      const target = this.slotX[i];
       if (p.tx === null) p.tx = target;
       else if (Math.abs(p.tx - target) > 0.5) {
         p.tx += (target - p.tx) * ease;
         busy = true;
       } else p.tx = target;
       const x = p.tx - this.trayScroll;
-      const k = cp * ts;
-      if (x < -k * 2 || x > W + k * 2) continue;
       const g = p.g;
-      const sx = x - (g.cx - g.bx) * k;
-      const sy = cy - (g.cy - g.by) * k;
+      const half = ((g.vx1 - g.vx0) * k) / 2;
+      if (x < -half - 20 || x > W + half + 20) continue;
+      if (g.id === this.liftId) {
+        lifted = [g, x, cy];
+        continue;
+      }
       if (this.selected === g.id) {
-        const r = k * (g.isSpecial ? 1.0 : 0.8);
-        const rg = ctx.createRadialGradient(x, cy, r * 0.3, x, cy, r * 1.25);
+        const r = k * (g.isSpecial ? 0.95 : 0.8);
+        const rg = ctx.createRadialGradient(x, cy, r * 0.3, x, cy, r * 1.2);
         rg.addColorStop(0, 'rgba(255,196,110,0.85)');
         rg.addColorStop(0.6, 'rgba(255,170,80,0.35)');
         rg.addColorStop(1, 'rgba(255,170,80,0)');
         ctx.fillStyle = rg;
         ctx.beginPath();
-        ctx.arc(x, cy, r * 1.25, 0, Math.PI * 2);
+        ctx.arc(x, cy, r * 1.2, 0, Math.PI * 2);
         ctx.fill();
         ctx.strokeStyle = 'rgba(226,132,58,0.95)';
         ctx.lineWidth = 3;
@@ -1141,13 +1481,87 @@ export class Game {
         ctx.arc(x, cy, r, 0, Math.PI * 2);
         ctx.stroke();
       }
-      const s = this.sprites[g.id];
-      const pad = s.shadowPad * k;
-      ctx.drawImage(s.shadow, sx - pad + 1.5, sy - pad + 3, g.bw * k + 2 * pad, g.bh * k + 2 * pad);
-      ctx.drawImage(s.canvas, sx, sy, g.bw * k, g.bh * k);
+      this.drawTrayPiece(g, x, cy, k, 1.5, 3);
     }
+    if (lifted) {
+      // held piece: lifts a little, grows and glows (feedback for "now you can pull it out")
+      const [g, x, y] = lifted;
+      const e = easeOut(clamp((t - this.liftT0) / 140, 0, 1));
+      if (e < 1) busy = true;
+      const s = k * (1 + 0.1 * e);
+      const yy = y - 5 * e;
+      const r = s * (g.isSpecial ? 0.95 : 0.85);
+      const rg = ctx.createRadialGradient(x, yy, r * 0.2, x, yy, r * 1.15);
+      rg.addColorStop(0, `rgba(255,214,140,${0.75 * e})`);
+      rg.addColorStop(1, 'rgba(255,214,140,0)');
+      ctx.fillStyle = rg;
+      ctx.beginPath();
+      ctx.arc(x, yy, r * 1.15, 0, Math.PI * 2);
+      ctx.fill();
+      this.drawTrayPiece(g, x, yy, s, 3 + 3 * e, 6 + 6 * e);
+    }
+
+    // "back to start" button, appears once the tray is scrolled
+    const want = this.trayScroll > 40 && !this.celebT0 ? 1 : 0;
+    if (Math.abs(this.btnA - want) > 0.01) {
+      this.btnA += (want - this.btnA) * Math.min(1, dt * 0.012);
+      busy = true;
+    } else this.btnA = want;
+    if (this.btnA > 0.01) this.drawBackButton(this.btnCX(), cy, this.btnA);
     ctx.restore();
     return busy;
+  }
+
+  private drawTrayPiece(g: PieceGeom, x: number, y: number, k: number, shx: number, shy: number) {
+    const ctx = this.ctx;
+    // (x, y) is the centre of the visible outline
+    const sx = x - ((g.vx0 + g.vx1) / 2 - g.bx) * k;
+    const sy = y - ((g.vy0 + g.vy1) / 2 - g.by) * k;
+    const s = this.sprites[g.id];
+    const pad = s.shadowPad * k;
+    ctx.drawImage(s.shadow, sx - pad + shx, sy - pad + shy, g.bw * k + 2 * pad, g.bh * k + 2 * pad);
+    ctx.drawImage(s.canvas, sx, sy, g.bw * k, g.bh * k);
+  }
+
+  private drawBackButton(x: number, y: number, a: number) {
+    const ctx = this.ctx;
+    ctx.save();
+    ctx.globalAlpha = a;
+    // soft halo so it reads on top of pieces
+    const halo = ctx.createRadialGradient(x, y, BTN_R * 0.8, x, y, BTN_R + 14);
+    halo.addColorStop(0, 'rgba(251,243,227,0.9)');
+    halo.addColorStop(1, 'rgba(251,243,227,0)');
+    ctx.fillStyle = halo;
+    ctx.beginPath();
+    ctx.arc(x, y, BTN_R + 14, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.shadowColor = 'rgba(90,55,20,0.35)';
+    ctx.shadowBlur = 8;
+    ctx.shadowOffsetY = 2;
+    ctx.beginPath();
+    ctx.arc(x, y, BTN_R, 0, Math.PI * 2);
+    const g = ctx.createLinearGradient(0, y - BTN_R, 0, y + BTN_R);
+    g.addColorStop(0, '#fffaf0');
+    g.addColorStop(1, '#f3e2c4');
+    ctx.fillStyle = g;
+    ctx.fill();
+    ctx.shadowColor = 'transparent';
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = 'rgba(176,96,60,0.55)';
+    ctx.stroke();
+    // double chevron pointing left
+    ctx.strokeStyle = '#b4583a';
+    ctx.lineWidth = 4;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.beginPath();
+    for (const o of [-6, 6]) {
+      ctx.moveTo(x + o + 5, y - 10);
+      ctx.lineTo(x + o - 5, y);
+      ctx.lineTo(x + o + 5, y + 10);
+    }
+    ctx.stroke();
+    ctx.restore();
   }
 
   private drawCelebrationBoard(ct: number): boolean {
@@ -1295,7 +1709,10 @@ export class Game {
     const candidates = this.pieces.filter((p) => p.state !== 'locked' && !keepSet.has(p.g.id));
     const need = Math.max(0, this.piecesLeft() - Math.max(n, keepSet.size));
     for (const p of candidates.slice(0, need)) {
-      if (p.state === 'tray') this.tray = this.tray.filter((t) => t !== p.g.id);
+      if (p.state === 'tray') {
+        this.tray = this.tray.filter((t) => t !== p.g.id);
+        this.trayChanged();
+      }
       if (p.state === 'loose') {
         const gid = p.group;
         const m = this.groups.get(gid);
@@ -1328,6 +1745,19 @@ export class Game {
       specialId: this.geom.specialId,
       block: { bc: this.geom.bc, br: this.geom.br },
       selected: this.selected,
+      trayH: this.trayH,
+      trayK: this.trayK,
+      safeB: this.safeB,
+      trayScroll: this.trayScroll,
+      maxScroll: this.maxScroll(),
+      slots: this.visibleTray().map((id, i) => {
+        const g = this.pieces[id].g;
+        const w = (g.vx1 - g.vx0) * this.trayK;
+        return [this.trayContentX(i) - w / 2, this.trayContentX(i) + w / 2];
+      }),
+      liftId: this.liftId,
+      mode: this.mode,
+      pointerId: this.pointerId,
       left: this.piecesLeft(),
       groups: [...this.groups.values()].map((m) => m.slice()),
       states: this.pieces.map((p) => p.state),
@@ -1345,7 +1775,7 @@ export class Game {
       this.invalidate();
     }
     this.pieces[id].tx = x;
-    return [x - this.trayScroll, this.trayTop() + this.trayH / 2];
+    return [x - this.trayScroll, this.trayMid()];
   }
 
   /** Screen (CSS px) of the body centre of a piece at its home spot. */
@@ -1363,10 +1793,29 @@ export class Game {
 
 // ---------------------------------------------------------------------------
 
+/**
+ * Grid for about `count` pieces on a picture of aspect w/h. Cells are square (the game
+ * centre-crops the picture to cols/rows), at least 4x4. We trade the piece-count error
+ * against how much of the picture the crop cuts away, preferring an exact count.
+ */
 export function gridFor(count: number, aspect: number): { cols: number; rows: number } {
-  const cols = Math.max(4, Math.round(Math.sqrt(count * aspect)));
-  const rows = Math.max(4, Math.round(count / cols));
-  return { cols, rows };
+  const a = aspect > 0 && isFinite(aspect) ? aspect : 4 / 3;
+  const n = Math.max(16, Math.round(count));
+  let best = { cols: 4, rows: 4 };
+  let bestScore = Infinity;
+  for (let rows = 4; rows <= 60; rows++) {
+    for (let cols = 4; cols <= 60; cols++) {
+      const g = cols / rows;
+      const cut = 1 - Math.min(g, a) / Math.max(g, a); // share of the picture cropped away
+      const err = Math.abs(cols * rows - n) / n;
+      const score = err * 2 + cut + Math.max(0, cut - 0.25) * 4;
+      if (score < bestScore - 1e-9) {
+        bestScore = score;
+        best = { cols, rows };
+      }
+    }
+  }
+  return best;
 }
 
 /** Faint cut lines over a w x h preview of the picture. */

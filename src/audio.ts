@@ -3,7 +3,16 @@
 
 let ctx: AudioContext | null = null;
 let master: GainNode | null = null;
-let enabled = localStorage.getItem('puzzel.sound') !== 'off';
+
+// Storage may throw (private mode, blocked cookies, sandboxed frames): never let that break sound.
+function readPref(): string | null {
+  try {
+    return localStorage.getItem('puzzel.sound');
+  } catch {
+    return null;
+  }
+}
+let enabled = readPref() !== 'off';
 
 export function soundEnabled() {
   return enabled;
@@ -11,11 +20,28 @@ export function soundEnabled() {
 
 export function setSoundEnabled(on: boolean) {
   enabled = on;
-  localStorage.setItem('puzzel.sound', on ? 'on' : 'off');
+  try {
+    localStorage.setItem('puzzel.sound', on ? 'on' : 'off');
+  } catch {
+    /* keep the choice for this visit only */
+  }
 }
 
-/** Call from a real tap (touchend/click) so iOS lets audio start. */
+/** resume() returns a promise that rejects when there was no user gesture: swallow that. */
+function safeResume() {
+  if (!ctx || ctx.state === 'running' || ctx.state === 'closed') return;
+  try {
+    const p = ctx.resume();
+    if (p && typeof p.catch === 'function') p.catch(() => {});
+  } catch {
+    /* ignore */
+  }
+}
+
+/** Call from a real tap (touchend/click) so iOS lets audio start. Cheap when already running,
+ *  so it is safe to call on every tap (iOS can suspend/interrupt the context at any time). */
 export function unlockAudio() {
+  if (ctx && ctx.state === 'running') return;
   try {
     // Play through the silent switch, like a game (decision in tech-stack notes).
     const nav = navigator as Navigator & { audioSession?: { type: string } };
@@ -26,23 +52,45 @@ export function unlockAudio() {
   if (!ctx) {
     const AC = window.AudioContext || (window as any).webkitAudioContext;
     if (!AC) return;
-    ctx = new AC();
+    try {
+      ctx = new AC();
+    } catch {
+      return;
+    }
     master = ctx.createGain();
     master.gain.value = 0.8;
     master.connect(ctx.destination);
   }
-  if (ctx.state === 'suspended') ctx.resume();
+  safeResume();
   // A silent buffer finishes the unlock on older iOS versions.
-  const b = ctx.createBuffer(1, 1, 22050);
-  const s = ctx.createBufferSource();
-  s.buffer = b;
-  s.connect(ctx.destination);
-  s.start(0);
+  try {
+    const b = ctx.createBuffer(1, 1, 22050);
+    const s = ctx.createBufferSource();
+    s.buffer = b;
+    s.connect(ctx.destination);
+    s.start(0);
+  } catch {
+    /* ignore */
+  }
+}
+
+// Unlock/resume on every real gesture end while the context is not running, and try again when
+// the app comes back to the front (iOS suspends or interrupts audio in the background).
+if (typeof document !== 'undefined') {
+  const onGesture = () => {
+    if (!ctx || ctx.state !== 'running') unlockAudio();
+  };
+  document.addEventListener('pointerup', onGesture, true);
+  document.addEventListener('touchend', onGesture, true);
+  document.addEventListener('click', onGesture, true);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') safeResume();
+  });
 }
 
 function ready(): AudioContext | null {
   if (!enabled || !ctx || !master) return null;
-  if (ctx.state !== 'running') ctx.resume();
+  if (ctx.state !== 'running') safeResume();
   return ctx;
 }
 

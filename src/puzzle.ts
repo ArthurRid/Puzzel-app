@@ -20,6 +20,11 @@ export interface PieceGeom {
   /** body centre in cell units (the cell centre, or the centre of the cute shape) */
   cx: number;
   cy: number;
+  /** visible bounds of the outline (tabs included), in cell units at home */
+  vx0: number;
+  vy0: number;
+  vx1: number;
+  vy1: number;
   /** filled outline; the special piece is the union of several sub-paths */
   paths: Path2D[];
   /** areas cut out of the piece (the cute shape, for the 4 block cells) */
@@ -79,11 +84,38 @@ function rev(pts: Pt[]): Pt[] {
   return pts.slice().reverse();
 }
 
-function cellPath(e: EdgeSet, c: number, r: number): Path2D {
+type Box = [number, number, number, number];
+
+/** Grow box `b` by the actual curve of an edge (sampled, tighter than the control hull). */
+function growByEdge(b: Box, pts: Pt[]) {
+  for (let k = 0; k < 3; k++) {
+    const p0 = pts[k * 3];
+    const p1 = pts[k * 3 + 1];
+    const p2 = pts[k * 3 + 2];
+    const p3 = pts[k * 3 + 3];
+    for (let i = 0; i <= 12; i++) {
+      const t = i / 12;
+      const u = 1 - t;
+      const a = u * u * u;
+      const bb = 3 * u * u * t;
+      const c = 3 * u * t * t;
+      const d = t * t * t;
+      const x = a * p0[0] + bb * p1[0] + c * p2[0] + d * p3[0];
+      const y = a * p0[1] + bb * p1[1] + c * p2[1] + d * p3[1];
+      if (x < b[0]) b[0] = x;
+      if (y < b[1]) b[1] = y;
+      if (x > b[2]) b[2] = x;
+      if (y > b[3]) b[3] = y;
+    }
+  }
+}
+
+function cellPath(e: EdgeSet, c: number, r: number, box?: Box): Path2D {
   const top = edgePoints(e.h[r][c], c, r, true);
   const right = edgePoints(e.v[c + 1][r], c + 1, r, false);
   const bottom = rev(edgePoints(e.h[r + 1][c], c, r + 1, true));
   const left = rev(edgePoints(e.v[c][r], c, r, false));
+  if (box) for (const pts of [top, right, bottom, left]) growByEdge(box, pts);
   const p = new Path2D();
   p.moveTo(top[0][0], top[0][1]);
   traceEdge(p, top);
@@ -113,6 +145,8 @@ export function buildPuzzle(cols: number, rows: number, seed: number, cuteId: st
       if (c < cols - 1) nb.push(id + 1);
       const block = inBlock(c, r);
       if (block) nb.push(specialId);
+      const box: Box = [c, r, c + 1, r + 1];
+      const path = cellPath(e, c, r, box);
       pieces.push({
         id,
         col: c,
@@ -125,7 +159,11 @@ export function buildPuzzle(cols: number, rows: number, seed: number, cuteId: st
         bh: 1 + 2 * PAD,
         cx: c + 0.5,
         cy: r + 0.5,
-        paths: [cellPath(e, c, r)],
+        vx0: box[0],
+        vy0: box[1],
+        vx1: box[2],
+        vy1: box[3],
+        paths: [path],
         cutout: block ? cute : null,
         neighbours: nb,
       });
@@ -144,6 +182,10 @@ export function buildPuzzle(cols: number, rows: number, seed: number, cuteId: st
     bh: size + 2 * sp,
     cx: bc + 1,
     cy: br + 1,
+    vx0: bc + M,
+    vy0: br + M,
+    vx1: bc + M + size,
+    vy1: br + M + size,
     paths: cute,
     cutout: null,
     neighbours: [br * cols + bc, br * cols + bc + 1, (br + 1) * cols + bc, (br + 1) * cols + bc + 1],

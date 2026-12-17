@@ -37,6 +37,12 @@ export interface GameOptions {
   onNearlyDone(): void;          // fired once when 3 pieces are left -> UI shows "Bijna klaar!"
   onCuteFound(name: string): void; // special piece locked -> UI shows e.g. "Je hebt een poesje gevonden!"
   onComplete(): void;            // after the in-canvas celebration (~3 s) -> UI shows the Gefeliciteerd overlay
+  // added in round 2 (all optional):
+  onCelebrate?(): void;                       // celebration starts -> UI hides toolbar/toasts
+  onSelectChange?(selected: boolean): void;   // a tray piece became (un)selected -> UI shows "Tik nu op de plek waar het stukje moet"
+  onEdgeFilterChange?(on: boolean): void;     // game changed the filter itself (e.g. hint) -> UI syncs the Randjes button
+  onProgress?(placed: number, total: number): void; // after every lock and once at start
+  onFirstMove?(): void;                       // first piece pulled out of the tray -> UI hides the first-time coach line
 }
 export class Game {
   constructor(stage: HTMLElement, opts: GameOptions); // creates and owns a <canvas> filling `stage`
@@ -47,6 +53,7 @@ export class Game {
   piecesLeft(): number;
   destroy(): void;                 // remove listeners, free canvases (set width/height = 0)
 }
+export function cropFor(image: PuzzleImage, cols: number, rows: number): { sx: number; sy: number; sw: number; sh: number }; // centre crop the game uses
 export function gridFor(count: number, aspect: number): { cols: number; rows: number }; // aspect = w/h; cols*rows ≈ count, cells ≈ square, min 4x4
 export function previewLines(ctx: CanvasRenderingContext2D, cols: number, rows: number, w: number, h: number, seed: number): void; // draws faint cut lines (for the picker preview)
 ```
