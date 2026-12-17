@@ -613,54 +613,117 @@ button:focus-visible,
   pointer-events: none;
 }
 
-/* Soft coach banner over the top of the board (never over the tray). */
-.coach {
-  position: absolute;
-  top: 10px;
-  left: 50%;
-  z-index: 5;
+/* Status area in the toolbar: counter, message line and Passend. The tools keep a fixed width,
+   so nothing jumps when a message or Passend comes and goes. Messages never cover the board. */
+.toolbar .tool {
+  flex: 0 0 112px;
+}
+
+.status {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+}
+
+.status .tool {
+  flex: 0 0 112px;
+}
+
+.status .tool[hidden] {
+  display: none;
+}
+
+.msg {
+  flex: 1 1 auto;
+  min-width: 0;
   display: flex;
   align-items: center;
-  gap: 12px;
-  max-width: min(1040px, calc(100% - 40px));
-  width: max-content;
-  padding: 10px 24px 10px 14px;
-  border-radius: 22px;
-  background: rgba(255, 250, 241, 0.93);
+  gap: 10px;
+  padding: 4px 14px 4px 10px;
+  border-radius: 18px;
+  background: rgba(255, 250, 241, 0.94);
   border: 2px solid rgba(143, 172, 136, 0.75);
-  box-shadow: 0 6px 18px rgba(90, 60, 30, 0.16);
   color: var(--ink);
-  font-size: 22px;
+  font-size: 18px;
   font-weight: 650;
-  line-height: 1.3;
+  line-height: 1.2;
   pointer-events: none;
+  visibility: hidden;
   opacity: 0;
-  transform: translate(-50%, -8px);
-  transition: opacity 0.45s ease, transform 0.45s ease;
+  transition: opacity 0.35s ease, visibility 0s linear 0.35s;
 }
 
-.coach.show {
+.msg.show {
+  visibility: visible;
   opacity: 1;
-  transform: translate(-50%, 0);
+  transition: opacity 0.35s ease;
 }
 
-.coach.select {
+.msg.pop.show {
+  animation: msg-pop 0.45s cubic-bezier(0.2, 1.3, 0.4, 1) both;
+}
+
+@keyframes msg-pop {
+  from {
+    transform: scale(0.94);
+  }
+}
+
+.msg-text {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.msg.select,
+.msg.cute {
   border-color: var(--terra);
 }
 
-.coach-icon {
-  flex: none;
-  width: 40px;
-  height: 40px;
+.msg.news {
+  font-size: 22px;
+  font-weight: 750;
+  color: var(--wood-dark);
 }
 
-.coach-icon svg {
+.msg-icon {
+  flex: none;
+  width: 36px;
+  height: 36px;
+}
+
+.msg-icon svg {
   width: 100%;
   height: 100%;
 }
 
-.coach.select .coach-icon {
+.msg.select .msg-icon {
   animation: wiggle 1.6s ease-in-out infinite;
+}
+
+/* Portrait (narrow): the status gets its own slim row under the buttons. */
+@media (max-width: 1000px) {
+  .toolbar {
+    flex-wrap: wrap;
+  }
+  .toolbar > .tool {
+    flex: 1 1 0;
+  }
+  .status {
+    order: 2;
+    flex: 1 1 100%;
+    height: 64px;
+  }
+  .status .tool {
+    min-height: 0;
+    flex-direction: row;
+    gap: 8px;
+    flex-basis: 160px;
+    font-size: 20px;
+  }
 }
 
 .stage canvas.framed {
@@ -678,61 +741,6 @@ button:focus-visible,
 
 .stage canvas {
   touch-action: none;
-}
-
-/* ---------- Toasts ---------- */
-
-.toasts {
-  position: fixed;
-  left: 0;
-  right: 0;
-  top: calc(var(--sat) + 110px);
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 10px;
-  pointer-events: none;
-  z-index: 40;
-}
-
-.toast {
-  padding: 18px 34px;
-  border-radius: 999px;
-  background: rgba(255, 250, 241, 0.97);
-  color: var(--wood-dark);
-  font-size: 28px;
-  font-weight: 750;
-  box-shadow: var(--shadow-lg);
-  border: 3px solid var(--sage);
-  animation: toast-in 0.5s cubic-bezier(0.2, 1.3, 0.4, 1) both;
-  text-align: center;
-  max-width: calc(100vw - 48px);
-}
-
-.toast.cute {
-  border-color: var(--terra);
-}
-
-.toast.out {
-  animation: toast-out 0.5s ease both;
-}
-
-@keyframes toast-in {
-  from {
-    opacity: 0;
-    transform: translateY(-16px) scale(0.92);
-  }
-  to {
-    opacity: 1;
-    transform: none;
-  }
-}
-
-@keyframes toast-out {
-  to {
-    opacity: 0;
-    transform: translateY(-10px);
-  }
 }
 
 /* ---------- Overlays ---------- */
@@ -941,9 +949,16 @@ button:focus-visible,
 
 .preparing.out {
   animation: fade-out 0.45s ease both;
+  pointer-events: none;
 }
 
-.preparing svg {
+.preparing .prep-back {
+  position: absolute;
+  top: calc(var(--sat) + 16px);
+  left: calc(var(--sal) + 20px);
+}
+
+.preparing > svg {
   width: 110px;
   height: 110px;
   animation: wiggle 1.4s ease-in-out infinite;
@@ -978,9 +993,6 @@ button:focus-visible,
   .progress {
     min-width: 88px;
     padding: 0 8px;
-  }
-  .coach {
-    font-size: 20px;
   }
   .brand h1 {
     font-size: 48px;

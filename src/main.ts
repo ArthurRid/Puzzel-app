@@ -33,6 +33,9 @@ const ICON = {
     '<rect x="2.5" y="5" width="19" height="15" rx="3"/><circle cx="8.5" cy="10.5" r="1.8"/><path d="M21.5 16.5l-5.5-5-7.5 8.5"/><path d="M8 5l1.3-2h5.4L16 5"/>',
   ),
   play: svg('<path d="M7 4.5v15l12.5-7.5z" fill="currentColor"/>'),
+  fit: svg(
+    '<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/><rect x="8.5" y="8.5" width="7" height="7" rx="1.5"/>',
+  ),
 };
 
 const PIECE_PATH =
@@ -214,12 +217,19 @@ function savedCountIndex() {
 let current: HTMLElement | null = null;
 let game: Game | null = null;
 let cleanup: (() => void) | null = null;
-/* Set while the game screen is up: a back swipe / back button asks first instead of leaving. */
+/* What a back swipe / back button does on the current screen (picker: home; game: ask first). */
 let onBack: (() => void) | null = null;
+/* Bumped on every screen change, so async work (like starting a game) can see it was cancelled. */
+let screenGen = 0;
+/* Extra things to undo when the current screen goes away (e.g. listeners of the complete panel). */
+const leaveHooks = new Set<() => void>();
 
 function show(screen: HTMLElement, onLeave?: () => void) {
+  screenGen++;
   clearScreenTimers();
   onBack = null;
+  leaveHooks.forEach((fn) => fn());
+  leaveHooks.clear();
   cleanup?.();
   cleanup = onLeave ?? null;
   current?.remove();
@@ -302,6 +312,7 @@ function showHome() {
   }
   inner.appendChild(grid);
   show(screen);
+  dropGuard(); // home is the first page: a back press here behaves normally again
 }
 
 /* ------------------------------------------------------------------ */
@@ -365,7 +376,7 @@ function showPicker(image: PuzzleImage) {
     ctx.imageSmoothingQuality = 'high';
     ctx.drawImage(image, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, canvas.width, canvas.height);
     try {
-      previewLines(ctx, cols, rows, canvas.width, canvas.height, seed);
+      previewLines(ctx, cols, rows, canvas.width, canvas.height, seed, cuteId);
     } catch {
       /* lines are a nicety */
     }
@@ -383,9 +394,10 @@ function showPicker(image: PuzzleImage) {
   const tail = h('div', 'spacer');
   track.appendChild(lead);
   const items = COUNTS.map((c, i) => {
-    const real = grids[i].cols * grids[i].rows + 1; // + the special cute piece
-    const sub = real === c.n ? 'stukjes' : `precies ${real}`;
-    const it = h('button', 'count', `<b>${c.n}</b><small>${sub}</small><span>${c.label}</span>`);
+    // The real number she will play (the grid for this picture + the special cute piece), so it
+    // matches the "Nog …" counter in the game.
+    const real = grids[i].cols * grids[i].rows + 1;
+    const it = h('button', 'count', `<b>${real}</b><small>stukjes</small><span>${c.label}</span>`);
     it.setAttribute('aria-label', `${real} stukjes, ${c.label}`);
     it.type = 'button';
     it.setAttribute('role', 'option');
@@ -488,6 +500,11 @@ function showPicker(image: PuzzleImage) {
     clearTimeout(targetTimer);
     canvas.width = canvas.height = 0;
   });
+  guardHistory();
+  onBack = () => {
+    showHome();
+    freeImage(image);
+  };
   updateArrows();
   sizeSpacers();
   drawPreview();
@@ -498,20 +515,37 @@ function showPicker(image: PuzzleImage) {
 /* ------------------------------------------------------------------ */
 
 async function startGame(image: PuzzleImage, grid: { cols: number; rows: number }, seed: number, cuteId: string) {
-  // 1. Overlay first, and let it paint.
+  // 1. Overlay first, and let it paint. It has its own Terug, which cancels the start.
+  document.querySelectorAll('.preparing').forEach((el) => el.remove()); // a double tap on Start
   const prep = h('div', 'preparing', `${PIECE_ICON}<div>Even voorbereiden…</div>`);
+  let cancelled = false;
+  let myGen = screenGen; // the picker's, then the game screen's
+  let built = false;
+  const bCancel = button('btn btn-back prep-back', `${ICON.back}Terug`, () => {
+    if (cancelled) return;
+    cancelled = true;
+    fadeOutRemove(prep, 300);
+    // If the game screen is already built underneath, leave it (this destroys the game).
+    if (built && screenGen === myGen) showPicker(image);
+  });
+  prep.appendChild(bCancel);
   document.body.appendChild(prep);
   const t0 = performance.now();
+  // Stop quietly if she cancelled, or left the picker some other way (back swipe).
+  const stale = () => cancelled || screenGen !== myGen || !prep.isConnected;
   await nextFrame();
   await nextFrame();
   await wait(30);
+  if (stale()) {
+    prep.remove();
+    return;
+  }
 
   // 2. Build the game screen underneath.
   const screen = h('div', 'screen game');
   const bar = h('div', 'toolbar');
   const stage = h('div', 'stage');
   screen.append(bar, stage);
-  const toasts = h('div', 'toasts');
 
   let previewOn = false;
   let edgesOn = false;
@@ -578,7 +612,21 @@ async function startGame(image: PuzzleImage, grid: { cols: number; rows: number 
     progNum.textContent = left ? String(left) : '✓';
     progress.setAttribute('aria-label', left ? `Nog ${left} stukjes` : 'Klaar!');
   };
-  bar.append(bBack, progress, bPreview, bEdges, bHint, bTidy, bSound);
+  /* Board zoomed in: a big "Passend" button brings the whole puzzle back into view. */
+  const bFit = tool('fit', ICON.fit, 'Passend', () => game?.resetZoom());
+  bFit.hidden = true;
+
+  /* Status area in the toolbar: the counter, a short message (coach line, "Tik nu op de plek…",
+     "Bijna klaar!", the cute-piece news) and Passend. Messages live here so they never cover the
+     board, the tray or the Voorbeeld picture. */
+  const status = h('div', 'status');
+  const msg = h('div', 'msg');
+  msg.setAttribute('aria-live', 'polite');
+  const msgIcon = h('span', 'msg-icon', PIECE_ICON);
+  const msgText = h('span', 'msg-text');
+  msg.append(msgIcon, msgText);
+  status.append(progress, msg, bFit);
+  bar.append(bBack, status, bPreview, bEdges, bHint, bTidy, bSound);
 
   /* While the preview is shown, any tap anywhere closes it, and that tap does nothing else:
      its pointer events and the click that follows are swallowed in the capture phase. */
@@ -604,38 +652,48 @@ async function startGame(image: PuzzleImage, grid: { cols: number; rows: number 
     previewOn = on;
     bPreview.setAttribute('aria-pressed', String(on));
     game?.setPreview(on);
+    paintCoach();
     clearTimeout(offTimer);
     if (on) offTimer = window.setTimeout(() => window.addEventListener('pointerdown', offTap, true), 0);
     else window.removeEventListener('pointerdown', offTap, true);
   }
 
-  // Soft banner over the board: first-time coach line, or "tap the spot" while a piece is selected.
-  const coach = h('div', 'coach');
-  coach.setAttribute('aria-live', 'polite');
-  const coachText = h('span');
-  coach.append(h('span', 'coach-icon', PIECE_ICON), coachText);
-  stage.appendChild(coach);
+  // Messages in the toolbar: a short news line ("Bijna klaar!") wins for a few seconds over the
+  // first-time coach line or "tap the spot" while a piece is selected. Hidden during Voorbeeld.
   let coachOn = Number(storeGet(GAMES_KEY) || 0) < COACH_GAMES;
   let selectOn = false;
+  let news: { text: string; cls: string } | null = null;
+  let newsTimer = 0;
   const paintCoach = () => {
-    const text = celebrating
-      ? ''
-      : selectOn
-        ? 'Tik nu op de plek waar het stukje moet.'
-        : coachOn
-          ? 'Sleep een stukje omhoog naar de puzzel — of tik erop en tik dan op de plek.'
-          : '';
-    if (text) coachText.textContent = text;
-    coach.classList.toggle('show', !!text);
-    coach.classList.toggle('select', selectOn);
+    const m = celebrating
+      ? null
+      : news
+        ? news
+        : selectOn
+          ? { text: 'Tik nu op de plek waar het stukje moet.', cls: 'select' }
+          : coachOn
+            ? { text: 'Sleep een stukje omhoog naar de puzzel, of tik erop en dan op de plek.', cls: '' }
+            : null;
+    if (m && msgText.textContent !== m.text) {
+      msgText.textContent = m.text;
+      msg.classList.remove('pop');
+      void msg.offsetWidth; // restart the little pop-in
+      msg.classList.add('pop');
+    }
+    msg.classList.remove('select', 'news', 'cute');
+    if (m) m.cls.split(' ').filter(Boolean).forEach((c) => msg.classList.add(c));
+    msg.classList.toggle('show', !!m && !previewOn);
   };
 
   function toast(text: string, cls = '', ms = 2800) {
     if (celebrating) return;
-    const t = h('div', `toast ${cls}`, '');
-    t.textContent = text;
-    toasts.appendChild(t);
-    setTimeout(() => fadeOutRemove(t, 500), ms);
+    news = { text, cls: `news ${cls}` };
+    clearTimeout(newsTimer);
+    newsTimer = window.setTimeout(() => {
+      news = null;
+      paintCoach();
+    }, ms);
+    paintCoach();
   }
 
   function leave(to: 'home' | 'picker') {
@@ -660,17 +718,23 @@ async function startGame(image: PuzzleImage, grid: { cols: number; rows: number 
     window.removeEventListener('pointerdown', offTap, true);
     window.removeEventListener('pointerup', swallow, true);
     window.removeEventListener('click', swallow, true);
+    clearTimeout(newsTimer);
     game?.destroy();
     game = null;
-    toasts.remove();
   });
-  // Back swipe / back button: ask first instead of silently leaving the puzzle.
+  myGen = screenGen;
+  built = true;
+  // Back swipe / back button: during play ask first; during the celebration do nothing; on the
+  // Gefeliciteerd panel it simply means "Andere foto" (nothing is lost any more).
   guardHistory();
   onBack = () => {
-    if (!finished) askStop();
+    if (finished) return leave('home');
+    guardHistory(); // stay on the puzzle
+    if (celebrating || document.querySelector('.overlay')) return;
+    askStop();
   };
-  document.body.appendChild(toasts);
   await nextFrame();
+  if (stale()) return; // cancelled while the screen was being built: show() was already undone
 
   const { cols, rows } = grid;
   try {
@@ -691,7 +755,7 @@ async function startGame(image: PuzzleImage, grid: { cols: number; rows: number 
         celebrating = true;
         setPreview(false);
         screen.classList.add('celebrating');
-        toasts.querySelectorAll<HTMLElement>('.toast').forEach((t) => fadeOutRemove(t, 500));
+        news = null;
         paintCoach();
       },
       onSelectChange(selected: boolean) {
@@ -704,6 +768,9 @@ async function startGame(image: PuzzleImage, grid: { cols: number; rows: number 
       },
       onProgress(placed: number, total: number) {
         setProgress(placed, total);
+      },
+      onZoomChange(zoom: number) {
+        bFit.hidden = !(zoom > 1.02);
       },
       onFirstMove() {
         coachOn = false;
@@ -732,6 +799,9 @@ async function startGame(image: PuzzleImage, grid: { cols: number; rows: number 
   // 3. Keep the overlay up briefly so it feels calm, then fade.
   const left = 600 - (performance.now() - t0);
   if (left > 0) await wait(left);
+  await nextFrame(); // let a Terug tap that came in during the build be handled first
+  if (cancelled) return;
+  cancelled = true; // too late to cancel: the game's own Terug takes over
   fadeOutRemove(prep, 450);
 }
 
@@ -739,6 +809,10 @@ async function startGame(image: PuzzleImage, grid: { cols: number; rows: number 
 /* Back-swipe guard                                                     */
 /* ------------------------------------------------------------------ */
 
+/* History: home is the app's own entry; picker and game share ONE extra entry on top of it, so a
+   back press there lands on home's entry and we decide what happens (onBack). Going home by a
+   button removes that extra entry again, so the next back press behaves normally. */
+let ignorePops = 0;
 function guardHistory() {
   try {
     if (!(history.state && history.state.puzzel)) history.pushState({ puzzel: 1 }, '');
@@ -746,10 +820,23 @@ function guardHistory() {
     /* sandboxed frame: no guard, fine */
   }
 }
+function dropGuard() {
+  try {
+    if (history.state && history.state.puzzel) {
+      ignorePops++;
+      history.back();
+    }
+  } catch {
+    /* fine */
+  }
+}
 window.addEventListener('popstate', () => {
-  if (!onBack) return;
-  guardHistory(); // stay on the puzzle
-  if (!document.querySelector('.overlay')) onBack();
+  if (ignorePops > 0) {
+    ignorePops--;
+    if (onBack) guardHistory(); // a new screen came up before the pop arrived
+    return;
+  }
+  onBack?.();
 });
 
 /* ------------------------------------------------------------------ */
@@ -831,31 +918,49 @@ function showComplete(image: PuzzleImage, stage?: HTMLElement, grid?: { cols: nu
   document.body.appendChild(ov);
 
   // Move the framed picture into the free space beside / above the sheet, so nothing covers it.
+  // The canvas lives in .stage (below the toolbar, overflow hidden), so the free area is the part
+  // of the stage that the sheet does not cover.
   const canvas = stage?.querySelector('canvas');
-  const r = stage && grid && boardRect(stage, grid.cols, grid.rows);
-  if (!canvas || !r) return;
+  if (!stage || !grid || !canvas) return;
   const fit = () => {
+    if (!canvas.isConnected || !panel.isConnected) return;
+    const r = boardRect(stage, grid.cols, grid.rows); // fresh: the game re-lays out on rotation
+    if (!r) return;
+    const cs = stage.getBoundingClientRect();
     // offsetWidth/Height ignore the slide-in transform, so this is where the sheet ends up.
     const side = window.innerWidth > window.innerHeight;
-    const reg = side
-      ? { x: 0, y: 0, w: window.innerWidth - panel.offsetWidth, h: window.innerHeight }
-      : { x: 0, y: 0, w: window.innerWidth, h: window.innerHeight - panel.offsetHeight };
+    const right = side ? Math.min(cs.right, window.innerWidth - panel.offsetWidth) : cs.right;
+    const bottom = side ? cs.bottom : Math.min(cs.bottom, window.innerHeight - panel.offsetHeight);
+    const reg = { x: cs.left, y: cs.top, w: right - cs.left, h: bottom - cs.top };
     const frame = Math.max(10, Math.min(r.w, r.h) * 0.04) + 6;
     const bw = r.w + frame * 2;
     const bh = r.h + frame * 2;
-    const k = Math.min(1.12, (reg.w - 48) / bw, (reg.h - 48) / bh);
+    const k = Math.min(1.12, (reg.w - 40) / bw, (reg.h - 40) / bh);
     if (!(k > 0.2)) return;
-    const cs = stage!.getBoundingClientRect();
-    const cx = r.x + r.w / 2 - cs.left;
+    const cx = r.x + r.w / 2 - cs.left; // board centre, stage px (= canvas px before transform)
     const cy = r.y + r.h / 2 - cs.top;
     const tx = reg.x + reg.w / 2 - cs.left - k * cx;
     const ty = reg.y + reg.h / 2 - cs.top - k * cy;
     const lx = r.x - cs.left - frame;
     const ly = r.y - cs.top - frame;
-    canvas.style.clipPath = `inset(${ly}px ${cs.width - lx - bw}px ${cs.height - ly - bh}px ${lx}px round 8px)`;
+    canvas.style.clipPath = `inset(${ly}px ${canvas.offsetWidth - lx - bw}px ${canvas.offsetHeight - ly - bh}px ${lx}px round 8px)`;
     canvas.style.transformOrigin = '0 0';
     canvas.style.transform = `translate(${tx}px, ${ty}px) scale(${k})`;
   };
+  // Re-fit after rotation / resize, once the game has re-laid out (its own ResizeObserver).
+  let raf = 0;
+  const refit = () => {
+    cancelAnimationFrame(raf);
+    raf = requestAnimationFrame(() => (raf = requestAnimationFrame(fit)));
+  };
+  window.addEventListener('resize', refit);
+  const ro = new ResizeObserver(refit);
+  ro.observe(stage);
+  leaveHooks.add(() => {
+    window.removeEventListener('resize', refit);
+    ro.disconnect();
+    cancelAnimationFrame(raf);
+  });
   canvas.classList.add('framed');
   requestAnimationFrame(fit);
 }
