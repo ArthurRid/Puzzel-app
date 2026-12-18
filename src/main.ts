@@ -86,7 +86,10 @@ function button(cls: string, html: string, onTap: () => void, label?: string) {
   const b = h('button', cls, html);
   b.type = 'button';
   if (label) b.setAttribute('aria-label', label);
-  b.addEventListener('click', onTap);
+  b.addEventListener('click', () => {
+    if (!b.matches('.arrow, .sound-toggle, .hint-button')) sfx.tick();
+    onTap();
+  });
   return b;
 }
 
@@ -666,6 +669,78 @@ async function startGame(image: PuzzleImage, grid: { cols: number; rows: number 
   let edgesOn = false;
 
   let celebrating = false;
+  const inventory = h('dialog', 'inventory');
+  inventory.setAttribute('aria-label', 'Stukjes kiezen');
+  const gridView = h('div', 'inventory-grid');
+  const chosen = new Set<number>();
+  const chevron = svg('<path d="M3 15l9-5 9 5"/>');
+  const openTray = button('tray-handle', chevron, openInventory, 'Stukjes kiezen');
+  openTray.setAttribute('aria-haspopup', 'dialog');
+  const closeTray = button('tray-handle', chevron, () => inventory.close(), 'Stukjes sluiten');
+  const send = button('inventory-send', '', () => {
+    if (!chosen.size) return;
+    game?.sendToBoard(chosen);
+    inventory.close();
+  });
+  send.setAttribute('aria-live', 'polite');
+  function countChosen() {
+    send.disabled = !chosen.size;
+    send.textContent = 'Verstuur (' + chosen.size + ')';
+  }
+  let thumbnails: IntersectionObserver | undefined;
+  function openInventory() {
+    if (!game || celebrating || inventory.open) return;
+    const ids = game.inventoryIds();
+    chosen.clear();
+    countChosen();
+    const tile = h('canvas');
+    tile.width = tile.height = 192;
+    // Only encode thumbnails close to the visible rows on large puzzles.
+    thumbnails?.disconnect();
+    thumbnails = new IntersectionObserver((entries, observer) => {
+      if (!inventory.open || !game || observer !== thumbnails) return;
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        const img = entry.target as HTMLImageElement;
+        img.src = game.inventoryThumb(Number(img.dataset.id), tile);
+        observer.unobserve(img);
+      }
+    }, { root: gridView, rootMargin: '250px 0px' });
+    const items = document.createDocumentFragment();
+    for (const [index,id] of ids.entries()) {
+      const item = button('inventory-item', '', () => {
+        if (chosen.has(id)) chosen.delete(id);
+        else chosen.add(id);
+        item.setAttribute('aria-pressed', String(chosen.has(id)));
+        countChosen();
+      }, 'Stukje ' + (index + 1));
+      item.setAttribute('aria-pressed', 'false');
+      const img = h('img');
+      img.alt = '';
+      img.draggable = false;
+      img.dataset.id = String(id);
+      thumbnails.observe(img);
+      item.append(img);
+      items.append(item);
+    }
+    if (!ids.length) items.append(h('p', '', edgesOn ? 'Geen randstukjes meer in de bak.' : 'Alle stukjes liggen op het bord.'));
+    gridView.replaceChildren(items);
+    inventory.showModal();
+    gridView.scrollTop = 0;
+  }
+  inventory.addEventListener('close', () => {
+    if (inventory.open) return;
+    thumbnails?.disconnect();
+    thumbnails = undefined;
+    gridView.replaceChildren();
+  });
+  inventory.addEventListener('click', e => {
+    if (e.target === inventory && e.clientY < inventory.getBoundingClientRect().top) inventory.close();
+  });
+  inventory.append(closeTray, gridView, send);
+  stage.append(openTray);
+  screen.append(inventory);
+
 
   const tool = (cls: string, icon: string, word: string, fn: () => void) =>
     button(`tool ${cls}`, `${icon}<span>${word}</span>`, fn);
@@ -699,9 +774,9 @@ async function startGame(image: PuzzleImage, grid: { cols: number; rows: number 
     game?.setEdgeFilter(edgesOn);
   });
   const paintEdges = () => bEdges.setAttribute('aria-pressed', String(edgesOn));
-  const bHint = tool('', ICON.bulb, 'Tip', () => game?.hint());
+  const bHint = tool('hint-button', ICON.bulb, 'Tip', () => game?.hint());
   const bTidy = tool('', ICON.broom, 'Opruimen', () => game?.tidy());
-  const bSound = tool('', '', '', () => {
+  const bSound = tool('sound-toggle', '', '', () => {
     setSoundEnabled(!soundEnabled());
     paintSound();
     if (soundEnabled()) sfx.tick();
@@ -834,6 +909,7 @@ async function startGame(image: PuzzleImage, grid: { cols: number; rows: number 
   }
 
   show(screen, () => {
+    thumbnails?.disconnect();
     session?.close();
     prep.remove();
     clearTimeout(offTimer);
@@ -849,6 +925,7 @@ async function startGame(image: PuzzleImage, grid: { cols: number; rows: number 
   guardHistory();
   onBack = () => {
     guardHistory();
+    if (inventory.open) { inventory.close(); return; }
     if (!session) { bCancel.click(); return; }
     if (!finished && document.querySelector('.overlay')) return;
     void askStop();
@@ -860,6 +937,7 @@ async function startGame(image: PuzzleImage, grid: { cols: number; rows: number 
   try {
     game = new Game(stage, {
       resume: saved?.board,
+      onTrayHeight(height) { openTray.style.bottom = height + 'px'; },
       onMove(board) { void session?.save(board); },
       image,
       cols,
@@ -867,7 +945,6 @@ async function startGame(image: PuzzleImage, grid: { cols: number; rows: number 
       seed,
       cuteId,
       onNearlyDone() {
-        sfx.shimmer();
         toast('Bijna klaar!', '', 3000);
       },
       onCuteFound(name: string) {
@@ -875,6 +952,7 @@ async function startGame(image: PuzzleImage, grid: { cols: number; rows: number 
       },
       onCelebrate() {
         celebrating = true;
+        openTray.hidden = true;
         setPreview(false);
         screen.classList.add('celebrating');
         news = null;
@@ -902,6 +980,7 @@ async function startGame(image: PuzzleImage, grid: { cols: number; rows: number 
         if (finished) return;
         finished = true;
         celebrating = true;
+        openTray.hidden = true;
         screen.classList.add('celebrating');
         paintCoach();
         storeSet(GAMES_KEY, String(Number(storeGet(GAMES_KEY) || 0) + 1));
@@ -927,6 +1006,7 @@ async function startGame(image: PuzzleImage, grid: { cols: number; rows: number 
   cancelled = true; // too late to cancel: the game's own Terug takes over
   session = new Session(image,{cols,rows,seed,cuteId,title},game.snapshot(),saved,
     failed => { error.hidden = !failed; });
+  if (!saved) sfx.deal();
   fadeOutRemove(prep, 450);
 }
 

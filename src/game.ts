@@ -41,6 +41,7 @@ export interface GameOptions {
   onCuteFound(name: string): void;
   onComplete(): void;
   onCelebrate?(): void;
+  onTrayHeight?(height: number): void;
   onSelectChange?(selected: boolean): void;
   onEdgeFilterChange?(on: boolean): void;
   onProgress?(placed: number, total: number): void;
@@ -64,8 +65,6 @@ interface PieceRT {
   at0: number;
   /** visual x in the tray content (px), eases to its slot */
   tx: number | null;
-  /** visual y offset from the tray middle (px; two tray rows in portrait), eases to its row */
-  ty: number | null;
   /** offset from the pointer while dragging (cell units) */
   dx: number;
   dy: number;
@@ -97,7 +96,6 @@ const TRAY_EDGE = 22; // px before the first / after the last tray piece
 const HOLD_MS = 250; // rest this long on a tray piece and it lifts
 const BTN_R = 27; // "back to start" button radius (54 px)
 const BTN_PANEL = 2 * BTN_R + 30; // the button sits on its own panel at the tray's left end: no piece under it
-const TRAY_ROW_GAP = 10; // px between the two tray rows (portrait)
 
 const GLIDE_MS = 140;
 const HINT_PULSE_S = 12; // the tip outline pulses this long, then just stays
@@ -199,10 +197,6 @@ export class Game {
   private trayK = 64;
   private safeB = 0;
   private slotX: number[] = [];
-  /** tray row of each visible slot (0 or 1), rows in use, px between row centres */
-  private slotR: number[] = [];
-  private trayRows = 1;
-  private rowPitch = 0;
   private trayW = 0;
   private trayDirty = true;
   private btnA = 0;
@@ -286,7 +280,7 @@ export class Game {
     this.ctx = this.canvas.getContext('2d')!;
 
     for (const g of this.geom.pieces) {
-      this.pieces.push({ g, state: 'tray', x: g.bx, y: g.by, group: 0, ox: 0, oy: 0, at0: 0, tx: null, ty: null, dx: 0, dy: 0 });
+      this.pieces.push({ g, state: 'tray', x: g.bx, y: g.by, group: 0, ox: 0, oy: 0, at0: 0, tx: null, dx: 0, dy: 0 });
     }
     // shuffled tray order (seeded)
     const rand = rng((opts.seed ^ 0x5bd1e995) >>> 0);
@@ -403,7 +397,7 @@ export class Game {
     this.edgeFilter = on;
     this.trayChanged();
     if (this.selected !== null && !this.visibleTray().includes(this.selected)) this.setSelected(null);
-    for (const id of this.tray) this.pieces[id].tx = this.pieces[id].ty = null;
+    for (const id of this.tray) this.pieces[id].tx = null;
     this.trayScroll = clamp(this.trayScroll, 0, this.maxScroll());
     this.trayTarget = null;
     this.invalidate();
@@ -444,6 +438,68 @@ export class Game {
     this.invalidate();
   }
 
+  inventoryIds() {
+    return this.visibleTray().slice();
+  }
+
+  inventoryThumb(id: number, canvas: HTMLCanvasElement) {
+    const g = this.pieces[id].g;
+    const c = canvas.getContext('2d')!;
+    const size = canvas.width;
+    const k = size * 0.94 / Math.max(g.vx1 - g.vx0, g.vy1 - g.vy0);
+    c.clearRect(0, 0, size, size);
+    c.drawImage(this.sprites[id].canvas,
+      size / 2 - ((g.vx0 + g.vx1) / 2 - g.bx) * k,
+      size / 2 - ((g.vy0 + g.vy1) / 2 - g.by) * k, g.bw * k, g.bh * k);
+    return canvas.toDataURL();
+  }
+
+  // One transaction. Pieces stay independent until the player moves them.
+  sendToBoard(selected: ReadonlySet<number>) {
+    if (this.destroyed || this.celebT0 || this.mode !== 'none') return;
+    const ids = this.visibleTray().filter(id => selected.has(id));
+    if (!ids.length) return;
+    this.anim = null;
+    this.panVX = this.panVY = this.trayVel = 0;
+    this.trayTarget = null;
+    this.setSelected(null);
+    this.hintId = null;
+    const sent = new Set(ids);
+    this.tray = this.tray.filter(id => !sent.has(id));
+    this.trayChanged();
+    this.trayScroll = Math.min(this.trayScroll, this.maxScroll());
+    for (const id of this.tray) this.pieces[id].tx = null;
+
+    // Fill the visible board in rows. Prefer spaces clear of existing groups.
+    // When zoomed, the player may be looking entirely at the parking area.
+    const zoomed = this.zoom > 1;
+    const left = zoomed ? 0 : this.boardX, top = zoomed ? 0 : this.boardY;
+    const w = zoomed ? this.W : this.boardW;
+    const h = zoomed ? this.playH : this.boardH;
+    const cols = Math.max(1, Math.round(w / this.cellPx), Math.ceil(Math.sqrt(ids.length * w / h)));
+    const rows = Math.max(1, Math.round(h / this.cellPx), Math.ceil(ids.length / cols));
+    const slots = Array.from({ length: cols * rows }, (_, i) =>
+      this.toCell(left + (i % cols + 0.5) * w / cols, top + (Math.floor(i / cols) + 0.5) * h / rows));
+    const occupied = this.z.map(id => this.pieces[id]);
+    const free = slots.filter(([x,y]) => !occupied.some(p =>
+      Math.hypot(p.x + p.g.cx - p.g.bx - x, p.y + p.g.cy - p.g.by - y) < 0.85));
+    const spots = free.length >= ids.length ? free : slots;
+    ids.forEach((id, i) => {
+      const p = this.pieces[id];
+      const [x,y] = spots[i];
+      p.state = 'loose';
+      p.tx = null;
+      p.ox = p.oy = p.at0 = 0;
+      p.x = x - (p.g.cx - p.g.bx);
+      p.y = y - (p.g.cy - p.g.by);
+      this.z.push(id);
+      this.clampGroup(this.newGroup([id]), false, true);
+    });
+    this.firstMove();
+    this.commitMove();
+    this.invalidate();
+  }
+
   tidy() {
     if (this.celebT0) return;
     if (this.mode === 'drag') this.endPointer();
@@ -453,7 +509,7 @@ export class Game {
       const p = this.pieces[id];
       p.state = 'tray';
       p.group = 0;
-      p.tx = p.ty = null;
+      p.tx = null;
       p.ox = p.oy = 0;
       this.tray.push(id);
     }
@@ -461,7 +517,6 @@ export class Game {
     this.z = [];
     this.groups.clear();
     this.commitMove();
-    sfx.plop();
     this.invalidate();
   }
 
@@ -610,22 +665,12 @@ export class Game {
       return [bw, bh];
     };
 
-    // portrait with many pieces: two tray rows when that costs the board (almost) nothing
-    const inner1 = Math.round(this.trayK * visH + 22);
-    const inner2 = Math.round(2 * this.trayK * visH + TRAY_ROW_GAP + 22);
-    const perRow = W / (this.trayK * 1.35 + TRAY_GAP);
-    this.trayRows =
-      H > W * 1.1 &&
-      this.geom.pieces.length > 1.5 * perRow &&
-      inner2 + this.safeB <= H * 0.4 &&
-      fitBoard(H - inner2 - this.safeB)[0] >= 0.97 * fitBoard(H - inner1 - this.safeB)[0]
-        ? 2
-        : 1;
-    const inner = this.trayRows === 2 ? inner2 : inner1;
+    // One horizontal strip. The expanded inventory provides the full grid.
+    const inner = Math.round(this.trayK * visH + 22);
     this.trayH = Math.min(Math.round(H * 0.4), inner + this.safeB);
     if (this.trayH < inner + this.safeB) this.trayK = Math.max(40, (this.trayH - this.safeB - 22) / visH);
-    this.rowPitch = this.trayK * visH + TRAY_ROW_GAP;
     this.playH = H - this.trayH;
+    this.opts.onTrayHeight?.(this.trayH);
 
     const [bw, bh] = fitBoard(this.playH);
     this.home = { x: (W - bw) / 2, y: (this.playH - bh) / 2, w: bw, h: bh };
@@ -642,7 +687,7 @@ export class Game {
     } else this.setView(1, this.home.x, this.home.y);
     this.trayScroll = clamp(this.trayScroll, 0, this.maxScroll());
     this.trayChanged();
-    for (const id of this.tray) this.pieces[id].tx = this.pieces[id].ty = null;
+    for (const id of this.tray) this.pieces[id].tx = null;
 
     this.paintBg();
     this.paintRecess();
@@ -1222,23 +1267,14 @@ export class Game {
     this.trayDirty = false;
     const vis = this.visibleTray();
     const k = this.trayK;
-    const R = this.trayRows;
     let x = TRAY_EDGE;
-    this.slotX = new Array(vis.length);
-    this.slotR = new Array(vis.length);
-    // R pieces per column (top, bottom), the column as wide as its widest piece
-    for (let i = 0; i < vis.length; i += R) {
-      let w = 0;
-      for (let j = i; j < Math.min(vis.length, i + R); j++) {
-        const g = this.pieces[vis[j]].g;
-        w = Math.max(w, (g.vx1 - g.vx0) * k);
-      }
-      for (let j = i; j < Math.min(vis.length, i + R); j++) {
-        this.slotX[j] = x + w / 2;
-        this.slotR[j] = j - i;
-      }
+    this.slotX = vis.map(id => {
+      const g = this.pieces[id].g;
+      const w = (g.vx1 - g.vx0) * k;
+      const centre = x + w / 2;
       x += w + TRAY_GAP;
-    }
+      return centre;
+    });
     this.trayW = x - TRAY_GAP + TRAY_EDGE;
   }
 
@@ -1251,16 +1287,6 @@ export class Game {
   /** y of the middle of the tray's usable band (above the home indicator) */
   private trayMid() {
     return this.trayTop() + (this.trayH - this.safeB) / 2;
-  }
-
-  /** y offset from trayMid() of tray row r */
-  private rowOff(r: number) {
-    return (r - (this.trayRows - 1) / 2) * this.rowPitch;
-  }
-
-  /** tray row under screen y */
-  private rowAt(y: number) {
-    return this.trayRows > 1 && y >= this.trayMid() ? 1 : 0;
   }
 
   /** content x of the visible centre of the i-th visible tray piece */
@@ -1295,15 +1321,13 @@ export class Game {
   }
 
   /** index into visibleTray under x, or -1 */
-  private trayHitIndex(x: number, y: number) {
+  private trayHitIndex(x: number) {
     const vis = this.visibleTray();
     this.ensureSlots();
     const cx = x + this.trayScroll;
-    const row = this.rowAt(y);
     let best = -1;
     let bd = Infinity;
     for (let i = 0; i < vis.length; i++) {
-      if (this.slotR[i] !== row) continue;
       const p = this.pieces[vis[i]];
       const px = p.tx ?? this.slotX[i];
       const half = ((p.g.vx1 - p.g.vx0) * this.trayK + TRAY_GAP) / 2;
@@ -1316,14 +1340,12 @@ export class Game {
     return bd <= 2 ? best : -1;
   }
 
-  private trayInsertIndex(x: number, y: number) {
+  private trayInsertIndex(x: number) {
     const vis = this.visibleTray();
     this.ensureSlots();
     const cx = x + this.trayScroll;
     let i = 0;
     while (i < vis.length && this.slotX[i] < cx) i++;
-    // two rows: in front of the column's top or bottom piece, by the row she dropped on
-    if (this.trayRows > 1 && i % 2 === 0) i = Math.min(vis.length, i + this.rowAt(y));
     // map to an index into the full tray list
     if (i >= vis.length) return this.tray.length;
     return this.tray.indexOf(vis[i]);
@@ -1489,7 +1511,7 @@ export class Game {
     this.pressCand = -1;
     this.liftId = -1;
     if (y >= this.trayTop()) {
-      const i = this.btnHit(x, y) ? -2 : this.trayHitIndex(x, y);
+      const i = this.btnHit(x, y) ? -2 : this.trayHitIndex(x);
       this.scrollOrigin = this.trayScroll;
       if (i === -2) {
         this.mode = 'btn';
@@ -1748,7 +1770,6 @@ export class Game {
     const gid = this.newGroup([id]);
     this.z.push(id);
     this.startDrag(gid, x, y, true);
-    sfx.pickup();
     this.firstMove();
     // zoomed in: bake this piece sharp at the zoomed size right away
     if (this.zoom > 1.02) this.planBake([id]);
@@ -1843,7 +1864,7 @@ export class Game {
   private resetPointer() {
     if (this.pointerId === null) return;
     if (this.mode === 'drag' && this.groups.has(this.dragGroup)) {
-      if (this.dragFromTray && this.lastY >= this.trayTop()) this.toTray(this.dragGroup, this.lastX, this.lastY);
+      if (this.dragFromTray && this.lastY >= this.trayTop()) this.toTray(this.dragGroup, this.lastX);
       else {
         this.clampGroup(this.dragGroup, true, true);
         this.commitMove();
@@ -1888,7 +1909,7 @@ export class Game {
     const i = vis.indexOf(id);
     // glide from its tray spot
     const fromX = i >= 0 ? (p.tx ?? this.trayContentX(i)) - this.trayScroll : x;
-    const fromY = this.trayMid() + (p.ty ?? 0);
+    const fromY = this.trayMid();
     this.tray = this.tray.filter((t) => t !== id);
     this.trayChanged();
     this.setSelected(null);
@@ -1903,14 +1924,13 @@ export class Game {
     p.at0 = now();
     const gid = this.newGroup([id]);
     this.z.push(id);
-    sfx.pickup();
     this.firstMove();
     this.settle(gid);
   }
 
-  private toTray(gid: number, x: number, y: number) {
+  private toTray(gid: number, x: number) {
     const members = (this.groups.get(gid) ?? []).slice().sort((a, b) => a - b);
-    let at = this.trayInsertIndex(x, y);
+    let at = this.trayInsertIndex(x);
     const set = new Set(members);
     this.z = this.z.filter((id) => !set.has(id));
     for (const id of members) {
@@ -1919,18 +1939,16 @@ export class Game {
       p.group = 0;
       p.at0 = 0;
       p.tx = x + this.trayScroll;
-      p.ty = clamp(y - this.trayMid(), this.rowOff(0), this.rowOff(this.trayRows - 1));
       this.tray.splice(at++, 0, id);
     }
     this.trayChanged();
     this.groups.delete(gid);
     this.commitMove();
-    sfx.plop();
   }
 
   private drop(gid: number, x: number, y: number) {
     if (y >= this.trayTop() - 4) {
-      this.toTray(gid, x, y);
+      this.toTray(gid, x);
       return;
     }
     // world only here: the view clamp comes after the snap test (a home spot at the edge of a
@@ -1942,6 +1960,7 @@ export class Game {
   /** Snap a group to the board or to neighbours, repeatedly, until nothing changes. */
   private settle(gid: number) {
     const tol = Math.max(0.4, 30 / this.cellPx);
+    let joinedAny = false;
     for (let guard = 0; guard < 50; guard++) {
       const members = this.groups.get(gid);
       if (!members) return;
@@ -1970,7 +1989,7 @@ export class Game {
             members.push(...other);
             for (const oid of other) this.pieces[oid].group = gid;
             this.raise(gid);
-            sfx.join();
+            joinedAny = true;
             joined = true;
             break outer;
           }
@@ -1981,6 +2000,7 @@ export class Game {
         break;
       }
     }
+    if (joinedAny) sfx.join();
     this.commitMove();
   }
 
@@ -2000,9 +2020,9 @@ export class Game {
       if (p.g.isSpecial) special = true;
       if (this.hintId === id) this.hintId = null;
     }
-    sfx.snap();
+    if (members.length >= 3 && this.piecesLeft() > 0) sfx.reward();
+    else sfx.snap();
     if (special) {
-      setTimeout(() => sfx.special(), 120);
       const shape = CUTE_SHAPES.find((s) => s.id === this.opts.cuteId);
       this.opts.onCuteFound(shape ? shape.name : 'een verrassing');
     }
@@ -2045,7 +2065,7 @@ export class Game {
     this.opts.onCelebrate?.();
     setTimeout(() => {
       if (!this.destroyed) sfx.complete();
-    }, 250);
+    }, 530);
     const { x: boardX, y: boardY, w: boardW, h: boardH } = this.celebRect();
     for (let i = 0; i < 160; i++) {
       const fromTop = i < 90;
@@ -2350,14 +2370,8 @@ export class Game {
         p.tx += (target - p.tx) * ease;
         busy = true;
       } else p.tx = target;
-      const ty = this.rowOff(this.slotR[i]);
-      if (p.ty === null) p.ty = ty;
-      else if (Math.abs(p.ty - ty) > 0.5) {
-        p.ty += (ty - p.ty) * ease;
-        busy = true;
-      } else p.ty = ty;
       const x = p.tx - this.trayScroll;
-      const y = cy + p.ty;
+      const y = cy;
       const g = p.g;
       const half = ((g.vx1 - g.vx0) * k) / 2;
       if (x < -half - 20 || x > W + half + 20) continue;
@@ -2670,7 +2684,7 @@ export class Game {
       selected: this.selected,
       trayH: this.trayH,
       trayK: this.trayK,
-      trayRows: this.trayRows,
+      trayRows: 1,
       bakeFinishes: this.bakeFinishes,
       hintId: this.hintId,
       safeB: this.safeB,
@@ -2713,8 +2727,7 @@ export class Game {
       this.invalidate();
     }
     this.pieces[id].tx = x;
-    this.pieces[id].ty = this.rowOff(this.slotR[i]);
-    return [x - this.trayScroll, this.trayMid() + this.rowOff(this.slotR[i])];
+    return [x - this.trayScroll, this.trayMid()];
   }
 
   /** Screen (CSS px) of the body centre of a piece at its home spot. */
