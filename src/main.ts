@@ -7,7 +7,7 @@ import { Session, duration } from './session';
 import { getImage, listSaves, removeSave, type Save } from './storage';
 import { sfx, soundEnabled, setSoundEnabled } from './audio';
 import { CUTE_SHAPES } from './shapes';
-import { Game, cropFor, gridFor, previewLines, type PuzzleImage } from './game';
+import { Game, canSplit, cropFor, gridFor, previewLines, type PuzzleImage } from './game';
 import { SAMPLES, drawSample } from './samples';
 
 /* ------------------------------------------------------------------ */
@@ -37,6 +37,7 @@ const ICON = {
   photo: svg(
     '<rect x="2.5" y="5" width="19" height="15" rx="3"/><circle cx="8.5" cy="10.5" r="1.8"/><path d="M21.5 16.5l-5.5-5-7.5 8.5"/><path d="M8 5l1.3-2h5.4L16 5"/>',
   ),
+  sections: svg('<rect x="3" y="3" width="18" height="18" rx="3"/><path d="M12 3v18M3 12h18"/><rect x="5.5" y="5.5" width="4" height="4" rx=".8" fill="currentColor" stroke="none"/>'),
   play: svg('<path d="M7 4.5v15l12.5-7.5z" fill="currentColor"/>'),
   fit: svg(
     '<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/><rect x="8.5" y="8.5" width="7" height="7" rx="1.5"/>',
@@ -828,7 +829,14 @@ async function startGame(image: PuzzleImage, grid: { cols: number; rows: number 
       item.append(img);
       items.append(item);
     }
-    if (!ids.length) items.append(h('p', '', edgesOn ? 'Geen randstukjes meer in de bak.' : 'Alle stukjes liggen op het bord.'));
+    if (!ids.length) {
+      const part = game.sectionState();
+      const active = part.active === null ? null : part.sections[part.active];
+      const text = active && active.placed === active.total ? 'Dit deel is klaar! Kies een ander deel.' :
+        edgesOn ? 'Geen randstukjes meer in de bak.' :
+        active ? 'Alle stukjes van dit deel liggen op het bord.' : 'Alle stukjes liggen op het bord.';
+      items.append(h('p', '', text));
+    }
     gridView.replaceChildren(items);
     inventory.showModal();
     gridView.scrollTop = 0;
@@ -881,6 +889,86 @@ async function startGame(image: PuzzleImage, grid: { cols: number; rows: number 
   const paintEdges = () => bEdges.setAttribute('aria-pressed', String(edgesOn));
   const bHint = tool('hint-button', ICON.bulb, 'Tip', () => game?.hint());
   const bTidy = tool('', ICON.broom, 'Opruimen', () => game?.tidy());
+
+  // A single saved puzzle, with an optional view/filter over its four regions.
+  const splitAvailable = canSplit(grid.cols, grid.rows);
+  const sectionDialog = h('dialog', 'section-dialog');
+  sectionDialog.setAttribute('aria-labelledby', 'section-heading');
+  const sectionHeader = h('div', 'section-header');
+  const sectionHeading = h('h2', '', 'Puzzel in delen');
+  sectionHeading.id = 'section-heading';
+  const closeSections = button('section-close', svg('<path d="M6 6l12 12M18 6L6 18"/>'),
+    () => sectionDialog.close(), 'Sluiten');
+  sectionHeader.append(sectionHeading, closeSections);
+  const sectionMap = h('div', 'section-map');
+  const sectionImage = h('canvas');
+  sectionImage.setAttribute('aria-hidden', 'true');
+  sectionMap.append(sectionImage);
+  const sectionSummary = h('p', 'section-summary');
+  const fullPuzzle = button('btn section-whole', 'Hele puzzel', () => chooseSection(null));
+  sectionDialog.append(sectionHeader, sectionSummary, sectionMap, fullPuzzle);
+  screen.append(sectionDialog);
+  const bSections = tool('section-tool', ICON.sections, 'Delen', openSections);
+  bSections.setAttribute('aria-haspopup', 'dialog');
+  bSections.setAttribute('aria-pressed', 'false');
+  let activeWasDone = false;
+
+  function paintSections() {
+    if (!game || !splitAvailable) return;
+    const { active, sections } = game.sectionState();
+    bSections.querySelector('span')!.textContent = active === null ? 'Delen' : 'Deel ' + (active + 1);
+    bSections.setAttribute('aria-pressed', String(active !== null));
+    bSections.setAttribute('aria-label', active === null ? 'Puzzel in delen' :
+      'Deel ' + (active + 1) + ', ander deel kiezen');
+    const part = active === null ? null : sections[active];
+    activeWasDone = !!part && part.placed === part.total;
+  }
+
+  function chooseSection(id: number | null) {
+    if (!game) return;
+    sectionDialog.close();
+    game.setSection(id);
+    paintSections();
+  }
+
+  function openSections() {
+    if (!game || celebrating || leaving || sectionDialog.open) return;
+    const { active, sections } = game.sectionState();
+    if (!sections.length) return;
+    // The map uses exactly the same center crop and cell boundaries as the board.
+    const { sx, sy, sw, sh } = cropFor(image, grid.cols, grid.rows);
+    const scale = 520 / Math.max(grid.cols, grid.rows);
+    sectionImage.width = Math.round(grid.cols * scale);
+    sectionImage.height = Math.round(grid.rows * scale);
+    sectionImage.getContext('2d')!.drawImage(image, sx, sy, sw, sh, 0, 0, sectionImage.width, sectionImage.height);
+    sectionMap.style.aspectRatio = grid.cols + ' / ' + grid.rows;
+    sectionMap.style.setProperty('--map-ratio', String(grid.cols / grid.rows));
+    sectionMap.querySelectorAll('button').forEach(el => el.remove());
+    sectionSummary.textContent = sections.filter(s => s.placed === s.total).length + ' van 4 delen klaar';
+    for (const part of sections) {
+      const done = part.placed === part.total;
+      const isActive = part.id === active;
+      const tile = button('section-tile', '', () => chooseSection(part.id),
+        'Deel ' + (part.id + 1) + ': ' + part.placed + ' van ' + part.total + ' stukjes' + (done ? ', klaar' : ''));
+      tile.style.left = 100 * part.x / grid.cols + '%';
+      tile.style.top = 100 * part.y / grid.rows + '%';
+      tile.style.width = 100 * part.w / grid.cols + '%';
+      tile.style.height = 100 * part.h / grid.rows + '%';
+      tile.setAttribute('aria-pressed', String(isActive));
+      tile.classList.toggle('done', done);
+      const label = h('span', 'section-label', '<b>Deel ' + (part.id + 1) + (done ? ' ✓' : '') +
+        '</b><small>' + (done ? 'Klaar' : part.placed + ' / ' + part.total) + '</small>');
+      tile.append(label);
+      sectionMap.append(tile);
+    }
+    fullPuzzle.setAttribute('aria-pressed', String(active === null));
+    sectionDialog.showModal();
+  }
+  sectionDialog.addEventListener('click', e => {
+    if (e.target !== sectionDialog) return;
+    const r = sectionDialog.getBoundingClientRect();
+    if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) sectionDialog.close();
+  });
   const bSound = tool('sound-toggle', '', '', () => {
     setSoundEnabled(!soundEnabled());
     paintSound();
@@ -921,7 +1009,12 @@ async function startGame(image: PuzzleImage, grid: { cols: number; rows: number 
   const msgText = h('span', 'msg-text');
   msg.append(msgIcon, msgText);
   status.append(progress, msg, bFit);
-  bar.append(bBack, status, bPreview, bEdges, bHint, bTidy, bSound);
+  bar.append(bBack, status, bPreview, bEdges, bHint, bTidy);
+  if (splitAvailable) {
+    bar.classList.add('with-sections');
+    bar.append(bSections);
+  }
+  bar.append(bSound);
 
   /* While the preview is shown, any tap anywhere closes it, and that tap does nothing else:
      its pointer events and the click that follows are swallowed in the capture phase. */
@@ -1030,6 +1123,7 @@ async function startGame(image: PuzzleImage, grid: { cols: number; rows: number 
   guardHistory();
   onBack = () => {
     guardHistory();
+    if (sectionDialog.open) { sectionDialog.close(); return; }
     if (inventory.open) { inventory.close(); return; }
     if (!session) { bCancel.click(); return; }
     if (!finished && document.querySelector('.overlay')) return;
@@ -1073,6 +1167,13 @@ async function startGame(image: PuzzleImage, grid: { cols: number; rows: number 
       },
       onProgress(placed: number, total: number) {
         setProgress(placed, total);
+        if (game && splitAvailable) {
+          const { active, sections } = game.sectionState();
+          const part = active === null ? null : sections[active];
+          const done = !!part && part.placed === part.total;
+          if (done && !activeWasDone && placed < total) toast('Deel klaar! Kies een ander deel.', '', 4200);
+          activeWasDone = done;
+        }
       },
       onZoomChange(zoom: number) {
         bFit.hidden = !(zoom > 1.02);
@@ -1101,6 +1202,7 @@ async function startGame(image: PuzzleImage, grid: { cols: number; rows: number 
     return;
   }
   if (progNum.textContent === '…') setProgress(0, game.piecesLeft());
+  paintSections();
   paintCoach();
 
   // 3. Keep the overlay up briefly so it feels calm, then fade.

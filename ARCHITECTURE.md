@@ -79,3 +79,7 @@ Toolbar buttons (big, icon + Dutch word): Terug, Voorbeeld (hold-or-toggle), Ran
 - Canvas memory on iOS is capped (~224–384 MB total): keep per-piece canvases small, bake shadows (no live shadowBlur except on the dragged group), free canvases on destroy.
 - Safe areas: `viewport-fit=cover`, `env(safe-area-inset-*)`. Re-layout on rotation.
 - Colors: warm, cozy, original (cream/wood/sage/terracotta), not purple gradients.
+
+### Optional puzzle sections (100-piece difficulty and above)
+
+`canSplit(cols, rows)` is based on the nearest difficulty tier because `gridFor` may round piece counts. `Game.sectionState()` returns the active zero-based section (or null for the full puzzle), its four cell rectangles, and locked/total counts. `Game.setSection(id | null)` changes the visible tray and loose-group filter, focuses the camera, and commits a save. The board remains a single deterministic grid; the special 2x2 block is never split by a boundary, and already joined groups remain accessible in every section they touch. The edge filter and hints operate within the active section. Whole-puzzle progress and final celebration remain unchanged. `BoardState.section` is optional, so older saves open in whole-puzzle mode without a schema migration.

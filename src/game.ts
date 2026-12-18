@@ -27,6 +27,8 @@ export interface BoardState {
   locked: number[];
   tray: number[];
   loose: { id: number; group: number; x: number; y: number }[];
+  /** Optional, zero-based active quadrant. Missing = whole puzzle (legacy saves). */
+  section?: number;
 }
 
 export interface GameOptions {
@@ -48,6 +50,17 @@ export interface GameOptions {
   onFirstMove?(): void;
   /** board zoom changed (1 = fit); fired when a zoom gesture/animation settles */
   onZoomChange?(zoom: number): void;
+}
+
+/** The nearest difficulty tier is 100 or above (gridFor may round the count). */
+export function canSplit(cols: number, rows: number) {
+  return cols * rows >= (64 + 100) / 2;
+}
+
+export interface PuzzleSection {
+  id: number;
+  x: number; y: number; w: number; h: number; // bounds in board cells
+  placed: number; total: number;
 }
 
 type PState = 'tray' | 'loose' | 'locked';
@@ -144,6 +157,10 @@ export class Game {
   private ctx: CanvasRenderingContext2D;
   private geom: PuzzleGeom;
   private crop: Crop;
+  private activeSection: number | null = null;
+  private sections: PuzzleSection[] = [];
+  private sectionIds: number[] = [];
+  private sectionOutlines: Path2D[] = [];
   private baker = new Baker();
   private sprites: Sprite[] = [];
   /** bake scale (device px per cell) of each sprite, and the scale the plan wants */
@@ -283,6 +300,7 @@ export class Game {
     for (const g of this.geom.pieces) {
       this.pieces.push({ g, state: 'tray', x: g.bx, y: g.by, group: 0, ox: 0, oy: 0, at0: 0, tx: null, dx: 0, dy: 0 });
     }
+    if (canSplit(opts.cols, opts.rows)) this.buildSections();
     // shuffled tray order (seeded)
     const rand = rng((opts.seed ^ 0x5bd1e995) >>> 0);
     const order = this.pieces.map((p) => p.g.id);
@@ -329,10 +347,11 @@ export class Game {
   /** Keep transient finger positions, canvas resources and animations out of saves. */
   snapshot(): BoardState {
     if (this.beforeDrag) {
-      const { locked, tray, loose } = this.beforeDrag;
-      return { locked: locked.slice(), tray: tray.slice(), loose: loose.map(p => ({ ...p })) };
+      const { locked, tray, loose, section } = this.beforeDrag;
+      return { locked: locked.slice(), tray: tray.slice(), loose: loose.map(p => ({ ...p })), ...(section !== undefined ? { section } : {}) };
     }
     return {
+      ...(this.activeSection !== null ? { section: this.activeSection } : {}),
       locked: this.pieces.filter(p => p.state === 'locked').map(p => p.g.id),
       tray: this.tray.slice(),
       loose: this.z.map(id => {
@@ -348,7 +367,7 @@ export class Game {
   }
 
   /** Reconstruct without playing sounds or firing placement and completion events. */
-  private restore({ locked, tray, loose }: BoardState) {
+  private restore({ locked, tray, loose, section }: BoardState) {
     const n = this.pieces.length;
     if (!Array.isArray(locked) || !Array.isArray(tray) || !Array.isArray(loose) ||
         locked.length + tray.length + loose.length !== n || locked.length === n) {
@@ -386,6 +405,84 @@ export class Game {
       this.z.push(id);
     }
     this.nearlyFired = n - locked.length <= 3;
+    if (section !== undefined && this.sections.some(s => s.id === section)) this.activeSection = section;
+  }
+
+  /** Divide the original grid, without ever cutting the special 2x2 shape. */
+  private buildSections() {
+    const { cols, rows, bc, br } = this.geom;
+    const midpoint = (n: number, block: number) => {
+      const m = Math.floor(n / 2);
+      return m === block + 1 ? m + 1 : m;
+    };
+    const x = midpoint(cols, bc), y = midpoint(rows, br);
+    this.sections = [
+      { id: 0, x: 0, y: 0, w: x, h: y, placed: 0, total: 0 },
+      { id: 1, x, y: 0, w: cols-x, h: y, placed: 0, total: 0 },
+      { id: 2, x: 0, y, w: x, h: rows-y, placed: 0, total: 0 },
+      { id: 3, x, y, w: cols-x, h: rows-y, placed: 0, total: 0 },
+    ];
+    this.sectionIds = this.pieces.map(({ g }) => (g.col >= x ? 1 : 0) + (g.row >= y ? 2 : 0));
+    // Follow the real interlocking grid edges rather than painting straight lines over tabs.
+    const e = buildEdges(cols, rows, this.opts.seed);
+    this.sectionOutlines = this.sections.map(s => {
+      const p = new Path2D();
+      const x1 = s.x + s.w, y1 = s.y + s.h;
+      p.moveTo(s.x, s.y);
+      for (let c = s.x; c < x1; c++) traceEdge(p, edgePoints(e.h[s.y][c], c, s.y, true));
+      for (let r = s.y; r < y1; r++) traceEdge(p, edgePoints(e.v[x1][r], x1, r, false));
+      for (let c = x1 - 1; c >= s.x; c--) traceEdge(p, edgePoints(e.h[y1][c], c, y1, true).slice().reverse());
+      for (let r = y1 - 1; r >= s.y; r--) traceEdge(p, edgePoints(e.v[s.x][r], s.x, r, false).slice().reverse());
+      p.closePath();
+      return p;
+    });
+  }
+
+  sectionState(): { active: number | null; sections: PuzzleSection[] } {
+    const sections = this.sections.map(s => ({ ...s, placed: 0, total: 0 }));
+    if (sections.length) for (const p of this.pieces) {
+      const s = sections[this.sectionIds[p.g.id]];
+      s.total++;
+      if (p.state === 'locked') s.placed++;
+    }
+    return { active: this.activeSection, sections };
+  }
+
+  /** Keep original positions and joined groups; a group spanning sections is accessible in both. */
+  private inSection(id: number) {
+    return this.activeSection === null || this.sectionIds[id] === this.activeSection;
+  }
+
+  private groupVisible(group: number) {
+    return this.activeSection === null || !!this.groups.get(group)?.some(id => this.inSection(id));
+  }
+
+  setSection(id: number | null) {
+    if (this.celebT0 || this.destroyed || (id !== null && !this.sections.some(s => s.id === id))) return;
+    this.resetPointer();
+    this.activeSection = id;
+    this.setSelected(null);
+    this.hintId = null;
+    this.trayChanged();
+    this.trayScroll = this.trayVel = 0;
+    this.trayTarget = null;
+    for (const tid of this.tray) this.pieces[tid].tx = null;
+    this.focusSection(true);
+    this.commitMove();
+    this.invalidate();
+  }
+
+  private focusSection(animate: boolean) {
+    const s = this.activeSection === null ? null : this.sections[this.activeSection];
+    const z = s ? clamp(Math.min(this.W * 0.84 / s.w, this.playH * 0.84 / s.h) / this.baseCell(), 1, this.maxZoom()) : 1;
+    const cx = s ? s.x + s.w / 2 : this.geom.cols / 2;
+    const cy = s ? s.y + s.h / 2 : this.geom.rows / 2;
+    if (animate) this.animateView(z, cx, cy);
+    else {
+      this.anim = null;
+      const k = this.baseCell() * z;
+      this.setView(z, this.W / 2 - cx * k, this.playH / 2 - cy * k);
+    }
   }
 
   setPreview(on: boolean) {
@@ -410,13 +507,16 @@ export class Game {
     const vis = this.visibleTray();
     if (this.selected !== null && this.pieces[this.selected].state === 'tray') id = this.selected;
     else if (vis.length) id = vis[Math.floor(Math.random() * vis.length)];
-    else if (this.tray.length) {
-      this.setEdgeFilter(false);
-      this.opts.onEdgeFilterChange?.(false);
-      id = this.tray[Math.floor(Math.random() * this.tray.length)];
-    } else {
-      const loose = this.pieces.filter((p) => p.state === 'loose');
-      if (loose.length) id = loose[Math.floor(Math.random() * loose.length)].g.id;
+    else {
+      const tray = this.tray.filter(id => this.inSection(id));
+      if (tray.length) {
+        this.setEdgeFilter(false);
+        this.opts.onEdgeFilterChange?.(false);
+        id = tray[Math.floor(Math.random() * tray.length)];
+      } else {
+        const loose = this.pieces.filter(p => p.state === 'loose' && this.inSection(p.g.id));
+        if (loose.length) id = loose[Math.floor(Math.random() * loose.length)].g.id;
+      }
     }
     if (id === null) return;
     if (this.pieces[id].state === 'tray') {
@@ -481,7 +581,7 @@ export class Game {
     const rows = Math.max(1, Math.round(h / this.cellPx), Math.ceil(ids.length / cols));
     const slots = Array.from({ length: cols * rows }, (_, i) =>
       this.toCell(left + (i % cols + 0.5) * w / cols, top + (Math.floor(i / cols) + 0.5) * h / rows));
-    const occupied = this.z.map(id => this.pieces[id]);
+    const occupied = this.z.map(id => this.pieces[id]).filter(p => this.groupVisible(p.group));
     const free = slots.filter(([x,y]) => !occupied.some(p =>
       Math.hypot(p.x + p.g.cx - p.g.bx - x, p.y + p.g.cy - p.g.by - y) < 0.85));
     const spots = free.length >= ids.length ? free : slots;
@@ -504,10 +604,11 @@ export class Game {
   tidy() {
     if (this.celebT0) return;
     if (this.mode === 'drag') this.endPointer();
-    const loose = this.z.slice();
+    const loose = this.z.filter(id => this.groupVisible(this.pieces[id].group));
     if (!loose.length) return;
     for (const id of loose) {
       const p = this.pieces[id];
+      this.groups.delete(p.group);
       p.state = 'tray';
       p.group = 0;
       p.tx = null;
@@ -515,8 +616,8 @@ export class Game {
       this.tray.push(id);
     }
     this.trayChanged();
-    this.z = [];
-    this.groups.clear();
+    const returned = new Set(loose);
+    this.z = this.z.filter(id => !returned.has(id));
     this.commitMove();
     this.invalidate();
   }
@@ -685,7 +786,8 @@ export class Game {
       const z = Math.min(keep.z, this.maxZoom());
       const k = this.baseCell() * z;
       this.setView(z, W / 2 - keep.cx * k, this.playH / 2 - keep.cy * k);
-    } else this.setView(1, this.home.x, this.home.y);
+    } else if (this.activeSection !== null) this.focusSection(false);
+    else this.setView(1, this.home.x, this.home.y);
     this.trayScroll = clamp(this.trayScroll, 0, this.maxScroll());
     this.trayChanged();
     for (const id of this.tray) this.pieces[id].tx = null;
@@ -1254,8 +1356,9 @@ export class Game {
   // tray helpers
 
   private visibleTray() {
-    if (!this.edgeFilter) return this.tray;
-    return this.tray.filter((id) => this.pieces[id].g.isBorder || this.pieces[id].g.isSpecial);
+    if (!this.edgeFilter && this.activeSection === null) return this.tray;
+    return this.tray.filter(id => this.inSection(id) &&
+      (!this.edgeFilter || this.pieces[id].g.isBorder || this.pieces[id].g.isSpecial));
   }
 
   private trayChanged() {
@@ -1398,12 +1501,14 @@ export class Game {
     const [cx, cy] = this.toCell(x, y);
     for (let i = this.z.length - 1; i >= 0; i--) {
       const p = this.pieces[this.z[i]];
+      if (!this.groupVisible(p.group)) continue;
       if (hitPiece(p.g, cx - p.x + p.g.bx, cy - p.y + p.g.by)) return p.g.id;
     }
     // forgiving second pass: the piece body within a small margin
     const m = Math.max(0.12, 10 / this.cellPx);
     for (let i = this.z.length - 1; i >= 0; i--) {
       const p = this.pieces[this.z[i]];
+      if (!this.groupVisible(p.group)) continue;
       const half = p.g.isSpecial ? (p.g.bw - 0.12) / 2 : 0.5;
       const bx = p.x + p.g.cx - p.g.bx;
       const by = p.y + p.g.cy - p.g.by;
@@ -1982,7 +2087,7 @@ export class Game {
         const p = this.pieces[id];
         for (const qid of p.g.neighbours) {
           const q = this.pieces[qid];
-          if (q.state !== 'loose' || q.group === gid) continue;
+          if (q.state !== 'loose' || q.group === gid || !this.groupVisible(q.group)) continue;
           const ddx = q.x - p.x - (q.g.bx - p.g.bx);
           const ddy = q.y - p.y - (q.g.by - p.g.by);
           if (Math.hypot(ddx, ddy) < tol) {
@@ -2141,6 +2246,23 @@ export class Game {
       // the board bed, at the view's zoom
       const M = RECESS_M * this.zoom;
       ctx.drawImage(this.recess, this.boardX - M, this.boardY - M, this.boardW + 2 * M, this.boardH + 2 * M);
+      if (this.activeSection !== null) {
+        const outline = this.sectionOutlines[this.activeSection];
+        ctx.save();
+        ctx.translate(this.boardX, this.boardY);
+        ctx.scale(cp, cp);
+        const inactive = new Path2D();
+        inactive.rect(0, 0, this.geom.cols, this.geom.rows);
+        inactive.addPath(outline);
+        ctx.fillStyle = 'rgba(86,75,60,0.24)';
+        ctx.fill(inactive, 'evenodd');
+        ctx.fillStyle = 'rgba(91,124,69,0.16)';
+        ctx.fill(outline);
+        ctx.strokeStyle = '#718757';
+        ctx.lineWidth = 2 / cp;
+        ctx.stroke(outline);
+        ctx.restore();
+      }
     }
 
     // tray scrolling physics
@@ -2171,6 +2293,7 @@ export class Game {
     for (const id of this.z) {
       if (dragSet?.has(id)) continue;
       const p = this.pieces[id];
+      if (!this.groupVisible(p.group)) continue;
       const [vx, vy] = this.visual(p, t);
       if (p.at0) busy = true;
       this.drawPiece(p, vx, vy, 1, 2 + cp * 0.03, 3 + cp * 0.05);
@@ -2394,6 +2517,16 @@ export class Game {
     ctx.clip();
 
     const vis = this.visibleTray();
+    if (!vis.length && this.activeSection !== null) {
+      const active = this.sectionState().sections[this.activeSection];
+      ctx.fillStyle = '#536444';
+      ctx.font = '600 16px system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(active.placed === active.total ? 'Deel klaar! Kies een ander deel.' :
+        this.edgeFilter ? 'Geen randstukjes in dit deel.' : 'Alle stukjes van dit deel liggen op het bord.',
+        W / 2, this.trayMid(), W - 20);
+    }
     this.ensureSlots();
     const k = this.trayK;
     const cy = this.trayMid();
@@ -2716,6 +2849,7 @@ export class Game {
       cellPx: this.cellPx,
       board: { x: this.boardX, y: this.boardY, w: this.boardW, h: this.boardH },
       trayTop: this.trayTop(),
+      sections: this.sectionState(),
       tray: this.visibleTray().slice(),
       specialId: this.geom.specialId,
       block: { bc: this.geom.bc, br: this.geom.br },

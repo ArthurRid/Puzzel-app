@@ -1213,3 +1213,66 @@ button:focus-visible,
   .inventory-grid { width: min(100%, 510px); }
   .inventory-send { min-height: 44px; margin-top: 5px; }
 }
+
+/* Section picker uses Puzzeltijd's own warm palette and large iPad touch targets. */
+.section-dialog {
+  width: min(520px, calc(100% - 24px));
+  max-width: none;
+  max-height: calc(100% - var(--sat) - var(--sab) - 24px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  border: 0;
+  border-radius: 26px;
+  padding: clamp(14px, 3vw, 26px);
+  color: var(--ink);
+  background: var(--card);
+  box-shadow: var(--shadow-lg);
+}
+.section-dialog::backdrop { background: rgb(27 44 26 / 52%); }
+.section-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.section-header h2 { margin: 0; color: var(--wood-dark); font-size: clamp(23px, 4vw, 30px); line-height: 1.15; }
+.section-close {
+  display: grid; place-items: center;
+  flex: 0 0 48px; height: 48px;
+  background: var(--sage-soft); color: var(--sage-dark);
+  border-radius: 50%;
+}
+.section-close svg { width: 25px; height: 25px; }
+.section-summary { color: var(--ink-soft); font-size: 19px; margin: 6px 0 14px; }
+.section-map {
+  position: relative; overflow: hidden; width: min(100%, calc(50vh * var(--map-ratio, 1)));
+  width: min(100%, calc(50dvh * var(--map-ratio, 1)));
+  margin: 0 auto 16px; border-radius: 14px;
+  background: var(--linen);
+}
+.section-map canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+.section-tile {
+  position: absolute; display: grid; place-items: center; padding: 3px;
+  border: 1.5px solid var(--card); background: rgba(31, 48, 29, .20);
+  color: white; text-shadow: 0 1px 3px #162414;
+  touch-action: manipulation;
+}
+.section-tile[aria-pressed=true] {
+  background: rgba(65, 98, 46, .10);
+  box-shadow: inset 0 0 0 4px #dce9b8;
+  z-index: 1;
+}
+.section-tile.done { background: rgba(45, 93, 46, .36); }
+.section-tile:active { background: rgba(36, 60, 33, .45); }
+.section-label {
+  display: flex; flex-direction: column; align-items: center;
+  gap: 2px; padding: 5px 10px; border-radius: 10px;
+  background: rgba(26, 42, 25, .79);
+  line-height: 1.2;
+}
+.section-label b { font-size: clamp(16px, 3.5vw, 23px); }
+.section-label small { font-size: clamp(12px, 2.8vw, 16px); font-weight: 650; }
+.section-whole { width: 100%; min-height: 58px; font-size: 22px; background: var(--forest-button); color: #fffaf1; box-shadow: none; }
+@media (min-width: 1161px) and (max-width: 1370px) {
+  .toolbar.with-sections > .tool { flex-basis: 97px; font-size: 16px; }
+}
+@media (max-width: 640px) {
+  .toolbar.with-sections > .tool { flex-basis: calc(25% - 5px); min-height: 56px; font-size: 13px; }
+  .toolbar.with-sections > .tool svg { width: 26px; height: 26px; }
+  .section-map { width: min(100%, calc(48dvh * var(--map-ratio, 1))); }
+}
