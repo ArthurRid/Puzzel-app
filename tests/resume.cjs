@@ -42,7 +42,16 @@ async function run(browser) {
   }
 
   await page.goto(process.env.BASE_URL || 'http://localhost:4173');
-  await tap('.sample');
+  assert.equal(await el('.art-tile').count(), 46);
+  await tap('.nav-sets');
+  assert.equal(await el('.set-card').count(), 4);
+  for (const [i, count] of [14,10,10,12].entries()) {
+    await el('.set-card').nth(i).tap();
+    assert.equal(await el('.art-tile').count(), count);
+    await tap('.set-back');
+  }
+  await tap('.set-feature');
+  await tap('.art-tile');
   await play('.start-btn');
   await place(3);
   await place(0, 1, 2);
@@ -96,12 +105,12 @@ async function run(browser) {
   assert.ok(library.includes(String(saved.total)), library);
   assert.match(library, /\d+:\d\d|\d+\s*(sec|min|uur)/i);
   await page.reload();
-  await el('.sample canvas').first().waitFor();
+  await el('.art-tile img').first().waitFor();
   assert.equal(await el('.resume-card').count(), 0);
   console.log('PASS last piece, Voltooid, duration and actual piece count');
 
   // A local, generated image keeps this test independent of personal files.
-  const buffer = await el('.sample canvas').first().screenshot();
+  const buffer = await el('.art-tile img').first().screenshot();
   await el('input[type=file]').setInputFiles({ name: 'fixture.png', mimeType: 'image/png', buffer });
   await el('.count').last().click();
   await play('.start-btn');

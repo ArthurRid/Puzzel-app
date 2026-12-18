@@ -8,7 +8,7 @@ import { getImage, listSaves, removeSave, type Save } from './storage';
 import { sfx, soundEnabled, setSoundEnabled } from './audio';
 import { CUTE_SHAPES } from './shapes';
 import { Game, cropFor, gridFor, previewLines, type PuzzleImage } from './game';
-import { SAMPLES, drawSample, sampleThumb } from './samples';
+import { SAMPLES, drawSample } from './samples';
 
 /* ------------------------------------------------------------------ */
 /* Icons (inline, so the single-file build needs no asset files)        */
@@ -256,10 +256,12 @@ function closeOverlays() {
 function navigation(screen: HTMLElement, library: boolean) {
   const nav = h('nav', 'bottom-nav');
   const icon = (path: string) => `<svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2" width="28" height="28" rx="7"/>${path}</svg>`;
-  const home = button('nav-home', icon('<circle cx="21" cy="10" r="2"/><path d="M5 23l8-10 6 7 3-3 5 6"/>')+'Galerij', () => { if (library || screen.classList.contains('collection-view')) showHome(); });
+  const home = button('nav-home', icon('<circle cx="21" cy="10" r="2"/><path d="M5 23l8-10 6 7 3-3 5 6"/>')+'Galerij', () => { browse(0); });
   const mine = button('nav-library', icon('<circle cx="16" cy="11" r="5"/><path d="M7 25a9 7 0 0 1 18 0Z"/>')+'Mijn puzzels', () => showLibrary());
-  (library ? mine : home).setAttribute('aria-current','page');
-  nav.append(home,mine);
+  const sets = button('nav-sets',icon('<path d="M8 9h16v6H8zM8 20h16M8 24h10"/>')+'Collecties',() => browse(0,true));
+  const daily = button('nav-day',icon('<path d="M3 10h26M10 15l5 6 8-8"/>')+'Dagelijks',dailyPuzzle);
+  (library ? mine : overview ? sets : home).setAttribute('aria-current','page');
+  nav.append(home,sets,daily,mine);
   screen.append(nav);
 }
 
@@ -354,96 +356,91 @@ async function showLibrary(done = false) {
   }
 }
 
-type Collection = typeof collections[number];
+type Artwork = typeof collections[number]['puzzles'][number];
+// Alternate collections in the gallery, keeping the original order in each set.
+const allPuzzles: Artwork[] = [];
+for (let row = 0; collections.some(set => row < set.puzzles.length); row++) {
+  for (const set of collections) if (set.puzzles[row]) allPuzzles.push(set.puzzles[row]);
+}
+const groups = [{ title: 'Alle', puzzles: allPuzzles }, ...collections];
 
-function artCard(title: string, thumb: string, open: () => void) {
-  const tile = button('collection-card', '', open);
-  const image = h('img');
-  image.alt = '';
-  image.loading = 'lazy';
-  image.src = thumb;
-  const caption = h('span');
-  caption.textContent = title;
-  tile.append(image, caption);
-  return tile;
+let pendingArt: AbortController | undefined;
+async function openArt(puzzle: Artwork) {
+  pendingArt?.abort();
+  const request = pendingArt = new AbortController();
+  const screen = current;
+  const tile = screen?.querySelectorAll<HTMLButtonElement>('.art-tile');
+  const target = Array.from(tile ?? []).find(b => b.title === puzzle.title);
+  target?.setAttribute('aria-busy','true');
+  try {
+    const response = await fetch(puzzle.full, { signal: request.signal });
+    if (!response.ok) throw new Error('Afbeelding ontbreekt');
+    const image = await loadPhoto(await response.blob());
+    if (screen !== current || request !== pendingArt) return freeImage(image);
+    showPicker(image, puzzle.title);
+  } catch {
+    if (screen === current && !request.signal.aborted)
+      alert('Laden mislukt. Tik opnieuw op de puzzel om het nog eens te proberen.');
+  } finally {
+    target?.removeAttribute('aria-busy');
+    if (request === pendingArt) pendingArt = undefined;
+  }
 }
 
-function showCollection(group: Collection, scroll = 0) {
-  const screen = h('div', 'screen home scroll collection-view');
-  const inner = h('div', 'home-inner');
-  const grid = h('div', 'collection-grid');
-  const error = h('p', 'save-error');
-  error.hidden = true;
-  error.setAttribute('role', 'alert');
-  const request = new AbortController();
-  let loading = false;
-  for (const puzzle of group.puzzles) {
-    const tile = artCard(puzzle.title, puzzle.thumb, async () => {
-      if (loading) return;
-      loading = true;
-      error.hidden = true;
-      tile.setAttribute('aria-busy', 'true');
-      const caption = tile.querySelector('span')!;
-      caption.textContent = 'Even geduld…';
-      try {
-        const response = await fetch(puzzle.full, { signal: request.signal });
-        if (!response.ok) throw new Error('Afbeelding ontbreekt');
-        const image = await loadPhoto(await response.blob());
-        if (current !== screen) return freeImage(image);
-        const position = screen.scrollTop;
-        showPicker(image, puzzle.title, () => showCollection(group, position));
-      } catch {
-        if (current === screen) {
-          error.textContent = 'Laden mislukt. Tik opnieuw op de puzzel om het nog eens te proberen.';
-          error.hidden = false;
-          window.setTimeout(() => { error.hidden = true; }, 3500);
-        }
-      } finally {
-        loading = false;
-        caption.textContent = puzzle.title;
-        tile.removeAttribute('aria-busy');
-      }
-    });
-    grid.append(tile);
-  }
-  inner.append(button('btn btn-back', ICON.back + 'Terug', showHome),
-    h('h2', 'section-title', group.title), grid);
-  screen.append(inner, error);
-  navigation(screen, false);
-  show(screen, () => request.abort());
-  screen.scrollTop = scroll;
-  guardHistory();
-  onBack = showHome;
+let category = 0;
+let overview = false;
+let detail = false;
+let galleryTop = 0;
+
+function browse(index: number, allCollections = false) {
+  category = index;
+  overview = allCollections && index === 0;
+  detail = allCollections && index > 0;
+  const feed = current?.querySelector('.gallery-feed');
+  if (feed) feed.scrollTop = 0;
+  galleryTop = 0;
+  showHome();
+}
+
+function dailyPuzzle() {
+  const now = new Date();
+  const day = Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()) / 86400000;
+  const sample = allPuzzles[day % allPuzzles.length];
+  void openArt(sample);
 }
 
 function showHome() {
   closeOverlays();
-  const screen = h('div', 'screen home scroll');
+  const screen = h('div', 'screen home gallery');
   const inner = h('div', 'home-inner');
-  screen.appendChild(inner);
-
-  const brand = h('div', 'brand');
-  brand.innerHTML = `<h1>Puzzeltijd</h1>`;
-  inner.appendChild(brand);
-
+  const header = h('header','gallery-head');
+  const feed = h('div','gallery-feed scroll');
+  const grid = h('div','art-grid');
+  feed.append(grid);
+  inner.append(header,feed);
+  screen.append(inner);
+  if (detail) {
+    screen.className += ' set-detail';
+    const back = button('set-back',ICON.back,() => browse(0,true),'Terug naar collecties');
+    header.append(back,h('h1','',groups[category].title));
+    thumbnail(groups[category].puzzles[0],header);
+  } else {
+    header.append(h('h1','',overview ? 'Collecties' : 'Galerij'));
+  }
 
   const input = h('input');
   input.type = 'file';
   input.accept = 'image/*';
   input.hidden = true;
-
   const err = h('p', 'error-note');
-  const card = button(
-    'photo-card',
-    `<span class="pc-icon">${ICON.photo}</span><span><span class="pc-title">Kies een foto</span></span>`,
-    () => {
-      err.classList.remove('show');
-      input.value = '';
-      input.click();
-    },
-  );
-  const sub = card.querySelector('.pc-title')!;
-
+  err.setAttribute('role','alert');
+  const card = button('own-photo', ICON.photo + '<span>Eigen foto</span>', () => {
+    err.classList.remove('show');
+    input.value = '';
+    input.click();
+  });
+  const sub = card.querySelector('span')!;
+  if (!detail) header.append(card,input,err);
   input.addEventListener('change', async () => {
     const file = input.files?.[0];
     if (!file) return;
@@ -456,43 +453,80 @@ function showHome() {
       err.textContent = 'Deze foto kon niet worden geopend. Probeer een andere.';
       err.classList.add('show');
     } finally {
-      sub.textContent = 'Kies een foto';
+      sub.textContent = 'Eigen foto';
       card.disabled = false;
     }
   });
 
-  inner.append(card, input, err);
-  const covers = h('div', 'collection-grid');
-  for (const group of collections) {
-    const cover = artCard(group.title, group.puzzles[0].thumb, () => showCollection(group));
-    cover.append(h('small', '', group.puzzles.length + ' puzzels'));
-    covers.append(cover);
+  if (!overview && !detail) {
+    const row = h('div','filter-row');
+    const strip = h('div','filters');
+    groups.forEach(({title}, i) => {
+      const chip = button('filter','', () => browse(i));
+      chip.textContent = title;
+      chip.setAttribute('aria-pressed',String(i === category));
+      strip.append(chip);
+    });
+    const squares = [3,14].flatMap(x => [3,14].map(y =>
+      `<rect x="${x}" y="${y}" width="7" height="7" rx="2"/>`)).join('');
+    row.append(strip,button('all-sets',svg(squares),() => browse(0,true),'Alle collecties'));
+    header.append(row);
   }
-  inner.append(h('h2', 'section-title', 'Collecties'), covers,
-    h('h2', 'section-title', 'Losse puzzels'));
 
-  const grid = h('div', 'sample-grid');
-  for (const s of SAMPLES) {
-    const b = button('sample', '', () => showPicker(drawSample(s.id), s.title), s.title);
-    const ph = h('div', 'thumb-ph');
-    b.appendChild(ph);
-    b.title = s.title;
-    grid.appendChild(b);
-    // Draw thumbnails after first paint so the home screen appears instantly.
-    requestAnimationFrame(() => {
-      try {
-        const t = sampleThumb(s.id, 480);
-        ph.replaceWith(t);
-      } catch {
-        /* keep placeholder */
-      }
+  function thumbnail(puzzle: Artwork, parent: HTMLElement) {
+    const slot = h('span','art-slot');
+    const img = h('img');
+    img.loading = 'lazy';
+    img.alt = '';
+    img.src = puzzle.thumb;
+    slot.append(img);
+    parent.append(slot);
+  }
+  function banner(i: number) {
+    const set = groups[i];
+    const b = button('set-cover','',() => browse(i,true),set.title + ' · ' + set.puzzles.length + ' puzzels');
+    const art = h('span','cover-art');
+    b.dataset.collection = String(i);
+    const covers = [[2,0],[2,1],[1,0],[2,0]][i-1] ?? [0,1];
+    covers.forEach(index => thumbnail(set.puzzles[index] ?? set.puzzles[0],art));
+    const title = h('strong');
+    title.textContent = set.title;
+    b.append(art,h('span','ribbon',set.puzzles.length + ' puzzels'),title,h('span','cover-next',ICON.next));
+    grid.append(b);
+  }
+  if (overview) {
+    grid.className += ' set-grid';
+    const all = button('set-feature','',() => browse(0),'Alle puzzels');
+    collections.slice(0,4).forEach((set,i) => thumbnail(set.puzzles[[0,0,7,2][i]] ?? set.puzzles[0],all));
+    all.append(h('strong','','Alle puzzels'));
+    grid.append(all);
+    groups.slice(1).forEach((set,i) => {
+      const cover = button('set-card','',() => browse(i+1,true),set.title);
+      thumbnail(set.puzzles[[0,2,6,2][i]] ?? set.puzzles[0],cover);
+      cover.append(h('strong','',set.title));
+      grid.append(cover);
+    });
+  } else {
+    groups[category].puzzles.forEach((s,i) => {
+      const featured = [3,1,2,4][(i-4)/10];
+      if (!category && featured && groups[featured]) banner(featured);
+      const b = button('art-tile','',() => openArt(s),s.title);
+      thumbnail(s,b);
+      b.title = s.title;
+      grid.append(b);
     });
   }
-  inner.appendChild(grid);
-  navigation(screen,false);
-  show(screen);
-  void latest(screen);
-  dropGuard(); // home is the first page: a back press here behaves normally again
+
+  if (!detail) navigation(screen,false);
+  show(screen, () => { galleryTop = feed.scrollTop; pendingArt?.abort(); });
+  feed.scrollTop = galleryTop;
+  const selected = header.querySelector<HTMLElement>('[aria-pressed=true]');
+  if (selected) selected.scrollIntoView({block:'nearest',inline:'center'});
+  if (!detail) void latest(screen);
+  if (overview || category) {
+    guardHistory();
+    onBack = () => browse(0,detail);
+  } else dropGuard();
 }
 
 /* ------------------------------------------------------------------ */
