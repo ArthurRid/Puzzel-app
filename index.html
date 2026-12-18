@@ -1281,14 +1281,402 @@ button:focus-visible,
 .save-error[hidden] {display:none}
 .overlay:has(.dialog) {z-index:1100}
 
+.collection-grid {
+  display:grid;
+  grid-template-columns:repeat(2,minmax(0,1fr));
+  gap:clamp(12px,2.4vw,25px);
+}
+@media(min-width:760px) {
+  .collection-grid {grid-template-columns:repeat(4,minmax(0,1fr))}
+}
+.collection-card {
+  display:flex;
+  flex-direction:column;
+  align-items:stretch;
+  background:#fff9eb;
+  border:1px solid #d6bd94;
+  border-radius:18px;
+  padding:5px 5px 12px;
+  box-shadow:0 4px 9px #58301320;
+  color:var(--pine);
+  font-size:clamp(17px,2.4vw,23px);
+  font-weight:750;
+  line-height:1.15;
+  gap:8px;
+  overflow-wrap:anywhere;
+}
+.collection-card img {
+  width:100%;
+  aspect-ratio:3/2;
+  object-fit:cover;
+  border-radius:13px;
+  background:#eadac0;
+}
+.collection-card small {font-size:16px;color:#784427;margin-top:auto}
+.collection-card:focus-visible {outline:3px solid var(--pine);outline-offset:3px}
+.collection-card:active {background:#f4e3bf}
+.collection-card[aria-busy] {opacity:.65}
+.collection-view .home-inner {padding-bottom:calc(var(--nav-height) + var(--sab) + 32px)}
+.collection-view .btn-back {position:relative;z-index:1}
+.collection-view .collection-card img {aspect-ratio:auto;height:auto}
+
 </style>
 </head>
   <body>
     <div id="app"></div>
     <script type="module">
 "use strict";
-// src/storage.ts
+// src/collections.ts
 const __module0 = (()=>{
+const boerenleven1 = "./art/boerenleven1.webp";
+const boerenleven1Small = "./art/boerenleven1Small.webp";
+const boerenleven2 = "./art/boerenleven2.webp";
+const boerenleven2Small = "./art/boerenleven2Small.webp";
+const boerenleven3 = "./art/boerenleven3.webp";
+const boerenleven3Small = "./art/boerenleven3Small.webp";
+const boerenleven4 = "./art/boerenleven4.webp";
+const boerenleven4Small = "./art/boerenleven4Small.webp";
+const boerenleven5 = "./art/boerenleven5.webp";
+const boerenleven5Small = "./art/boerenleven5Small.webp";
+const boerenleven6 = "./art/boerenleven6.webp";
+const boerenleven6Small = "./art/boerenleven6Small.webp";
+const boerenleven7 = "./art/boerenleven7.webp";
+const boerenleven7Small = "./art/boerenleven7Small.webp";
+const boerenleven8 = "./art/boerenleven8.webp";
+const boerenleven8Small = "./art/boerenleven8Small.webp";
+const boerenleven9 = "./art/boerenleven9.webp";
+const boerenleven9Small = "./art/boerenleven9Small.webp";
+const boerenleven10 = "./art/boerenleven10.webp";
+const boerenleven10Small = "./art/boerenleven10Small.webp";
+const boerenleven11 = "./art/boerenleven11.webp";
+const boerenleven11Small = "./art/boerenleven11Small.webp";
+const boerenleven12 = "./art/boerenleven12.webp";
+const boerenleven12Small = "./art/boerenleven12Small.webp";
+const boerenleven13 = "./art/boerenleven13.webp";
+const boerenleven13Small = "./art/boerenleven13Small.webp";
+const boerenleven14 = "./art/boerenleven14.webp";
+const boerenleven14Small = "./art/boerenleven14Small.webp";
+const huizen1 = "./art/huizen1.webp";
+const huizen1Small = "./art/huizen1Small.webp";
+const huizen2 = "./art/huizen2.webp";
+const huizen2Small = "./art/huizen2Small.webp";
+const huizen3 = "./art/huizen3.webp";
+const huizen3Small = "./art/huizen3Small.webp";
+const huizen4 = "./art/huizen4.webp";
+const huizen4Small = "./art/huizen4Small.webp";
+const huizen5 = "./art/huizen5.webp";
+const huizen5Small = "./art/huizen5Small.webp";
+const huizen6 = "./art/huizen6.webp";
+const huizen6Small = "./art/huizen6Small.webp";
+const huizen7 = "./art/huizen7.webp";
+const huizen7Small = "./art/huizen7Small.webp";
+const huizen8 = "./art/huizen8.webp";
+const huizen8Small = "./art/huizen8Small.webp";
+const huizen9 = "./art/huizen9.webp";
+const huizen9Small = "./art/huizen9Small.webp";
+const huizen10 = "./art/huizen10.webp";
+const huizen10Small = "./art/huizen10Small.webp";
+const feestdagen1 = "./art/feestdagen1.webp";
+const feestdagen1Small = "./art/feestdagen1Small.webp";
+const feestdagen2 = "./art/feestdagen2.webp";
+const feestdagen2Small = "./art/feestdagen2Small.webp";
+const feestdagen3 = "./art/feestdagen3.webp";
+const feestdagen3Small = "./art/feestdagen3Small.webp";
+const feestdagen4 = "./art/feestdagen4.webp";
+const feestdagen4Small = "./art/feestdagen4Small.webp";
+const feestdagen5 = "./art/feestdagen5.webp";
+const feestdagen5Small = "./art/feestdagen5Small.webp";
+const feestdagen6 = "./art/feestdagen6.webp";
+const feestdagen6Small = "./art/feestdagen6Small.webp";
+const feestdagen7 = "./art/feestdagen7.webp";
+const feestdagen7Small = "./art/feestdagen7Small.webp";
+const feestdagen8 = "./art/feestdagen8.webp";
+const feestdagen8Small = "./art/feestdagen8Small.webp";
+const feestdagen9 = "./art/feestdagen9.webp";
+const feestdagen9Small = "./art/feestdagen9Small.webp";
+const feestdagen10 = "./art/feestdagen10.webp";
+const feestdagen10Small = "./art/feestdagen10Small.webp";
+const nederland1 = "./art/nederland1.webp";
+const nederland1Small = "./art/nederland1Small.webp";
+const nederland2 = "./art/nederland2.webp";
+const nederland2Small = "./art/nederland2Small.webp";
+const nederland3 = "./art/nederland3.webp";
+const nederland3Small = "./art/nederland3Small.webp";
+const nederland4 = "./art/nederland4.webp";
+const nederland4Small = "./art/nederland4Small.webp";
+const nederland5 = "./art/nederland5.webp";
+const nederland5Small = "./art/nederland5Small.webp";
+const nederland6 = "./art/nederland6.webp";
+const nederland6Small = "./art/nederland6Small.webp";
+const nederland7 = "./art/nederland7.webp";
+const nederland7Small = "./art/nederland7Small.webp";
+const nederland8 = "./art/nederland8.webp";
+const nederland8Small = "./art/nederland8Small.webp";
+const nederland9 = "./art/nederland9.webp";
+const nederland9Small = "./art/nederland9Small.webp";
+const nederland10 = "./art/nederland10.webp";
+const nederland10Small = "./art/nederland10Small.webp";
+const nederland11 = "./art/nederland11.webp";
+const nederland11Small = "./art/nederland11Small.webp";
+const nederland12 = "./art/nederland12.webp";
+const nederland12Small = "./art/nederland12Small.webp";
+const collections = [
+    {
+        title: 'Het boerenleven',
+        puzzles: [
+            {
+                title: 'Lentetuin',
+                full: boerenleven1,
+                thumb: boerenleven1Small
+            },
+            {
+                title: 'Moestuin',
+                full: boerenleven2,
+                thumb: boerenleven2Small
+            },
+            {
+                title: 'Bakkerij',
+                full: boerenleven3,
+                thumb: boerenleven3Small
+            },
+            {
+                title: 'Bloemenkraam',
+                full: boerenleven4,
+                thumb: boerenleven4Small
+            },
+            {
+                title: 'Hooitijd',
+                full: boerenleven5,
+                thumb: boerenleven5Small
+            },
+            {
+                title: 'Watermolen',
+                full: boerenleven6,
+                thumb: boerenleven6Small
+            },
+            {
+                title: 'Lavendelhoeve',
+                full: boerenleven7,
+                thumb: boerenleven7Small
+            },
+            {
+                title: 'Bergschuur',
+                full: boerenleven8,
+                thumb: boerenleven8Small
+            },
+            {
+                title: 'Appeloogst',
+                full: boerenleven9,
+                thumb: boerenleven9Small
+            },
+            {
+                title: 'Pompoenveld',
+                full: boerenleven10,
+                thumb: boerenleven10Small
+            },
+            {
+                title: 'Naaizolder',
+                full: boerenleven11,
+                thumb: boerenleven11Small
+            },
+            {
+                title: 'Kippenhok',
+                full: boerenleven12,
+                thumb: boerenleven12Small
+            },
+            {
+                title: 'Winterkas',
+                full: boerenleven13,
+                thumb: boerenleven13Small
+            },
+            {
+                title: 'Winterslee',
+                full: boerenleven14,
+                thumb: boerenleven14Small
+            }
+        ]
+    },
+    {
+        title: 'Sprookjeshuizen',
+        puzzles: [
+            {
+                title: 'Bloesemhuis',
+                full: huizen1,
+                thumb: huizen1Small
+            },
+            {
+                title: 'Vuurtoren',
+                full: huizen2,
+                thumb: huizen2Small
+            },
+            {
+                title: 'Esdoornbrug',
+                full: huizen3,
+                thumb: huizen3Small
+            },
+            {
+                title: 'Citroenvilla',
+                full: huizen4,
+                thumb: huizen4Small
+            },
+            {
+                title: 'Berghut',
+                full: huizen5,
+                thumb: huizen5Small
+            },
+            {
+                title: 'Grachtenpand',
+                full: huizen6,
+                thumb: huizen6Small
+            },
+            {
+                title: 'Woestijnhof',
+                full: huizen7,
+                thumb: huizen7Small
+            },
+            {
+                title: 'Meerhuis',
+                full: huizen8,
+                thumb: huizen8Small
+            },
+            {
+                title: 'Maanlicht',
+                full: huizen9,
+                thumb: huizen9Small
+            },
+            {
+                title: 'Tropenhuis',
+                full: huizen10,
+                thumb: huizen10Small
+            }
+        ]
+    },
+    {
+        title: 'Feestdagen',
+        puzzles: [
+            {
+                title: 'De kerstexpress',
+                full: feestdagen1,
+                thumb: feestdagen1Small
+            },
+            {
+                title: 'De kerstkoekjeskeuken',
+                full: feestdagen2,
+                thumb: feestdagen2Small
+            },
+            {
+                title: 'Besneeuwde boomgaard',
+                full: feestdagen3,
+                thumb: feestdagen3Small
+            },
+            {
+                title: 'Middernacht bij de klokkentoren',
+                full: feestdagen4,
+                thumb: feestdagen4Small
+            },
+            {
+                title: 'Vuurwerk aan de gracht',
+                full: feestdagen5,
+                thumb: feestdagen5Small
+            },
+            {
+                title: 'Nieuwjaar in de tuin',
+                full: feestdagen6,
+                thumb: feestdagen6Small
+            },
+            {
+                title: 'Een warme wintermuts',
+                full: feestdagen7,
+                thumb: feestdagen7Small
+            },
+            {
+                title: 'De magische sneeuwbol',
+                full: feestdagen8,
+                thumb: feestdagen8Small
+            },
+            {
+                title: 'De vuurwerkkoningin',
+                full: feestdagen9,
+                thumb: feestdagen9Small
+            },
+            {
+                title: 'Het kerstcadeautje',
+                full: feestdagen10,
+                thumb: feestdagen10Small
+            }
+        ]
+    },
+    {
+        title: 'Typisch Nederland',
+        puzzles: [
+            {
+                title: 'Lente in de Bollenstreek',
+                full: nederland1,
+                thumb: nederland1Small
+            },
+            {
+                title: 'Winter in Friesland',
+                full: nederland2,
+                thumb: nederland2Small
+            },
+            {
+                title: 'Herfst in Amsterdam',
+                full: nederland3,
+                thumb: nederland3Small
+            },
+            {
+                title: 'Het melkmeisje in Delft',
+                full: nederland4,
+                thumb: nederland4Small
+            },
+            {
+                title: 'Vissersboten op Texel',
+                full: nederland5,
+                thumb: nederland5Small
+            },
+            {
+                title: 'Bloemen en parels',
+                full: nederland6,
+                thumb: nederland6Small
+            },
+            {
+                title: 'De kamer van de schilder',
+                full: nederland7,
+                thumb: nederland7Small
+            },
+            {
+                title: 'De stier in de Achterhoek',
+                full: nederland8,
+                thumb: nederland8Small
+            },
+            {
+                title: 'De schutters van Amsterdam',
+                full: nederland9,
+                thumb: nederland9Small
+            },
+            {
+                title: 'Het puttertje',
+                full: nederland10,
+                thumb: nederland10Small
+            },
+            {
+                title: 'De zwaan in de Biesbosch',
+                full: nederland11,
+                thumb: nederland11Small
+            },
+            {
+                title: 'Het vrolijke huisgezin',
+                full: nederland12,
+                thumb: nederland12Small
+            }
+        ]
+    }
+];
+
+return { collections };
+})();
+// src/storage.ts
+const __module1 = (()=>{
 const VERSION = 1;
 let connection;
 function open() {
@@ -1420,8 +1808,8 @@ function removeSave(id) {
 return { putSave, listSaves, getImage, removeSave };
 })();
 // src/session.ts
-const __module1 = (()=>{
-const { putSave } = __module0;
+const __module2 = (()=>{
+const { putSave } = __module1;
 function duration(ms) {
     const s = Math.floor(ms / 1000);
     const two = (n)=>String(n).padStart(2, '0');
@@ -1542,7 +1930,7 @@ class Session {
 return { duration, Session };
 })();
 // src/cues.ts
-const __module2 = (()=>{
+const __module3 = (()=>{
 const cues = {
     tick: {
         format: 'pcm',
@@ -1577,8 +1965,8 @@ const cues = {
 return { cues };
 })();
 // src/audio.ts
-const __module3 = (()=>{
-const { cues } = __module2;
+const __module4 = (()=>{
+const { cues } = __module3;
 let ctx = null;
 let master = null;
 function readPref() {
@@ -1688,7 +2076,7 @@ const sfx = {
 return { soundEnabled, setSoundEnabled, unlockAudio, sfx };
 })();
 // src/shapes.ts
-const __module4 = (()=>{
+const __module5 = (()=>{
 function rng(seed) {
     let s = seed >>> 0 || 1;
     return ()=>{
@@ -2148,8 +2536,8 @@ function cutePaths(id, ox, oy, size) {
 return { rng, randomEdge, edgePoints, traceEdge, CUTE_SHAPES, cutePaths };
 })();
 // src/puzzle.ts
-const __module5 = (()=>{
-const { rng, randomEdge, edgePoints, traceEdge, cutePaths } = __module4;
+const __module6 = (()=>{
+const { rng, randomEdge, edgePoints, traceEdge, cutePaths } = __module5;
 const PAD = 0.4;
 const CUTE_MARGIN = 0.25;
 function buildEdges(cols, rows, seed) {
@@ -2461,10 +2849,10 @@ function freeSprite(s) {
 return { PAD, CUTE_MARGIN, buildEdges, buildPuzzle, hitPiece, cropFor, MAX_SPRITE, capScale, Baker, freeSprite };
 })();
 // src/game.ts
-const __module6 = (()=>{
-const { sfx } = __module3;
-const { CUTE_SHAPES, rng, edgePoints, traceEdge, cutePaths } = __module4;
-const { buildPuzzle, buildEdges, hitPiece, CUTE_MARGIN, Baker, MAX_SPRITE, cropFor, freeSprite, PAD } = __module5;
+const __module7 = (()=>{
+const { sfx } = __module4;
+const { CUTE_SHAPES, rng, edgePoints, traceEdge, cutePaths } = __module5;
+const { buildPuzzle, buildEdges, hitPiece, CUTE_MARGIN, Baker, MAX_SPRITE, cropFor, freeSprite, PAD } = __module6;
 
 const TRAY_GAP = 14;
 const TRAY_EDGE = 22;
@@ -5066,7 +5454,7 @@ function previewLines(ctx, cols, rows, w, h, seed, cuteId) {
 return { cropFor, Game, gridFor, previewLines };
 })();
 // src/samples.ts
-const __module7 = (()=>{
+const __module8 = (()=>{
 const SAMPLES = [
     {
         id: 'tulpen',
@@ -8605,15 +8993,17 @@ function sampleThumb(id, w) {
 return { SAMPLES, drawSample, sampleThumb };
 })();
 // src/main.ts
-const __module8 = (()=>{
+const __module9 = (()=>{
 
 
-const { Session, duration } = __module1;
-const { getImage, listSaves, removeSave } = __module0;
-const { sfx, soundEnabled, setSoundEnabled } = __module3;
-const { CUTE_SHAPES } = __module4;
-const { Game, cropFor, gridFor, previewLines } = __module6;
-const { SAMPLES, drawSample, sampleThumb } = __module7;
+
+const { collections } = __module0;
+const { Session, duration } = __module2;
+const { getImage, listSaves, removeSave } = __module1;
+const { sfx, soundEnabled, setSoundEnabled } = __module4;
+const { CUTE_SHAPES } = __module5;
+const { Game, cropFor, gridFor, previewLines } = __module7;
+const { SAMPLES, drawSample, sampleThumb } = __module8;
 const svg = (body, extra = '')=>`<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" ${extra}>${body}</svg>`;
 const ICON = {
     back: svg('<path d="M15 5l-7 7 7 7"/>'),
@@ -8811,7 +9201,7 @@ function navigation(screen, library) {
     const nav = h('nav', 'bottom-nav');
     const icon = (path)=>`<svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2" width="28" height="28" rx="7"/>${path}</svg>`;
     const home = button('nav-home', icon('<circle cx="21" cy="10" r="2"/><path d="M5 23l8-10 6 7 3-3 5 6"/>') + 'Galerij', ()=>{
-        if (library) showHome();
+        if (library || screen.classList.contains('collection-view')) showHome();
     });
     const mine = button('nav-library', icon('<circle cx="16" cy="11" r="5"/><path d="M7 25a9 7 0 0 1 18 0Z"/>') + 'Mijn puzzels', ()=>showLibrary());
     (library ? mine : home).setAttribute('aria-current', 'page');
@@ -8916,6 +9306,67 @@ async function showLibrary(done = false) {
         inner.append(button('btn btn-primary', 'Opnieuw proberen', ()=>showLibrary(done)));
     }
 }
+function artCard(title, thumb, open) {
+    const tile = button('collection-card', '', open);
+    const image = h('img');
+    image.alt = '';
+    image.loading = 'lazy';
+    image.src = thumb;
+    const caption = h('span');
+    caption.textContent = title;
+    tile.append(image, caption);
+    return tile;
+}
+function showCollection(group, scroll = 0) {
+    const screen = h('div', 'screen home scroll collection-view');
+    const inner = h('div', 'home-inner');
+    const grid = h('div', 'collection-grid');
+    const error = h('p', 'save-error');
+    error.hidden = true;
+    error.setAttribute('role', 'alert');
+    const request = new AbortController();
+    let loading = false;
+    for (const puzzle of group.puzzles){
+        const tile = artCard(puzzle.title, puzzle.thumb, async ()=>{
+            if (loading) return;
+            loading = true;
+            error.hidden = true;
+            tile.setAttribute('aria-busy', 'true');
+            const caption = tile.querySelector('span');
+            caption.textContent = 'Even geduld…';
+            try {
+                const response = await fetch(puzzle.full, {
+                    signal: request.signal
+                });
+                if (!response.ok) throw new Error('Afbeelding ontbreekt');
+                const image = await loadPhoto(await response.blob());
+                if (current !== screen) return freeImage(image);
+                const position = screen.scrollTop;
+                showPicker(image, puzzle.title, ()=>showCollection(group, position));
+            } catch  {
+                if (current === screen) {
+                    error.textContent = 'Laden mislukt. Tik opnieuw op de puzzel om het nog eens te proberen.';
+                    error.hidden = false;
+                    window.setTimeout(()=>{
+                        error.hidden = true;
+                    }, 3500);
+                }
+            } finally{
+                loading = false;
+                caption.textContent = puzzle.title;
+                tile.removeAttribute('aria-busy');
+            }
+        });
+        grid.append(tile);
+    }
+    inner.append(button('btn btn-back', ICON.back + 'Terug', showHome), h('h2', 'section-title', group.title), grid);
+    screen.append(inner, error);
+    navigation(screen, false);
+    show(screen, ()=>request.abort());
+    screen.scrollTop = scroll;
+    guardHistory();
+    onBack = showHome;
+}
 function showHome() {
     closeOverlays();
     const screen = h('div', 'screen home scroll');
@@ -8953,7 +9404,13 @@ function showHome() {
         }
     });
     inner.append(card, input, err);
-    inner.appendChild(h('h2', 'section-title', 'Of kies een plaatje'));
+    const covers = h('div', 'collection-grid');
+    for (const group of collections){
+        const cover = artCard(group.title, group.puzzles[0].thumb, ()=>showCollection(group));
+        cover.append(h('small', '', group.puzzles.length + ' puzzels'));
+        covers.append(cover);
+    }
+    inner.append(h('h2', 'section-title', 'Collecties'), covers, h('h2', 'section-title', 'Losse puzzels'));
     const grid = h('div', 'sample-grid');
     for (const s of SAMPLES){
         const b = button('sample', '', ()=>showPicker(drawSample(s.id), s.title), s.title);
@@ -8974,14 +9431,14 @@ function showHome() {
     void latest(screen);
     dropGuard();
 }
-function showPicker(image, title = 'Eigen foto') {
+function showPicker(image, title = 'Eigen foto', goBack = showHome) {
     closeOverlays();
     const screen = h('div', 'screen picker');
     const seed = randomSeed();
     const cuteId = randomCute();
     const top = h('div', 'topbar');
     top.append(button('btn btn-back', `${ICON.back}Terug`, ()=>{
-        showHome();
+        goBack();
         freeImage(image);
     }), h('h2', '', 'Hoeveel stukjes?'));
     const wrap = h('div', 'preview-wrap');
@@ -9133,7 +9590,7 @@ function showPicker(image, title = 'Eigen foto') {
     });
     guardHistory();
     onBack = ()=>{
-        showHome();
+        goBack();
         freeImage(image);
     };
     updateArrows();
