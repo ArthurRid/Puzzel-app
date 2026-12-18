@@ -1,0 +1,47 @@
+name: Publish Puzzeltijd
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: puzzeltijd-pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci
+      - run: npx --no-install tsc --noEmit
+      - run: |
+          rm -rf dist-single
+          node tools/preview.mjs
+          test -s dist-single/index.html
+          printf '%s\n' "$GITHUB_SHA" > dist-single/version.txt
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist-single
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Publish to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
