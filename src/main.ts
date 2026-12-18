@@ -1,6 +1,8 @@
 /// <reference types="vite/client" />
 import './style.css';
 import './library.css';
+import './collections.css';
+import { collections } from './collections';
 import { Session, duration } from './session';
 import { getImage, listSaves, removeSave, type Save } from './storage';
 import { sfx, soundEnabled, setSoundEnabled } from './audio';
@@ -254,7 +256,7 @@ function closeOverlays() {
 function navigation(screen: HTMLElement, library: boolean) {
   const nav = h('nav', 'bottom-nav');
   const icon = (path: string) => `<svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2" width="28" height="28" rx="7"/>${path}</svg>`;
-  const home = button('nav-home', icon('<circle cx="21" cy="10" r="2"/><path d="M5 23l8-10 6 7 3-3 5 6"/>')+'Galerij', () => { if (library) showHome(); });
+  const home = button('nav-home', icon('<circle cx="21" cy="10" r="2"/><path d="M5 23l8-10 6 7 3-3 5 6"/>')+'Galerij', () => { if (library || screen.classList.contains('collection-view')) showHome(); });
   const mine = button('nav-library', icon('<circle cx="16" cy="11" r="5"/><path d="M7 25a9 7 0 0 1 18 0Z"/>')+'Mijn puzzels', () => showLibrary());
   (library ? mine : home).setAttribute('aria-current','page');
   nav.append(home,mine);
@@ -352,6 +354,68 @@ async function showLibrary(done = false) {
   }
 }
 
+type Collection = typeof collections[number];
+
+function artCard(title: string, thumb: string, open: () => void) {
+  const tile = button('collection-card', '', open);
+  const image = h('img');
+  image.alt = '';
+  image.loading = 'lazy';
+  image.src = thumb;
+  const caption = h('span');
+  caption.textContent = title;
+  tile.append(image, caption);
+  return tile;
+}
+
+function showCollection(group: Collection, scroll = 0) {
+  const screen = h('div', 'screen home scroll collection-view');
+  const inner = h('div', 'home-inner');
+  const grid = h('div', 'collection-grid');
+  const error = h('p', 'save-error');
+  error.hidden = true;
+  error.setAttribute('role', 'alert');
+  const request = new AbortController();
+  let loading = false;
+  for (const puzzle of group.puzzles) {
+    const tile = artCard(puzzle.title, puzzle.thumb, async () => {
+      if (loading) return;
+      loading = true;
+      error.hidden = true;
+      tile.setAttribute('aria-busy', 'true');
+      const caption = tile.querySelector('span')!;
+      caption.textContent = 'Even geduld…';
+      try {
+        const response = await fetch(puzzle.full, { signal: request.signal });
+        if (!response.ok) throw new Error('Afbeelding ontbreekt');
+        const image = await loadPhoto(await response.blob());
+        if (current !== screen) return freeImage(image);
+        const position = screen.scrollTop;
+        showPicker(image, puzzle.title, () => showCollection(group, position));
+      } catch {
+        if (current === screen) {
+          error.textContent = 'Laden mislukt. Tik opnieuw op de puzzel om het nog eens te proberen.';
+          error.hidden = false;
+          window.setTimeout(() => { error.hidden = true; }, 3500);
+        }
+      } finally {
+        loading = false;
+        caption.textContent = puzzle.title;
+        tile.removeAttribute('aria-busy');
+      }
+    });
+    grid.append(tile);
+  }
+  inner.append(button('btn btn-back', ICON.back + 'Terug', showHome),
+    h('h2', 'section-title', group.title), grid);
+  screen.append(inner, error);
+  navigation(screen, false);
+  show(screen, () => request.abort());
+  screen.scrollTop = scroll;
+  guardHistory();
+  onBack = showHome;
+}
+
 function showHome() {
   closeOverlays();
   const screen = h('div', 'screen home scroll');
@@ -398,7 +462,14 @@ function showHome() {
   });
 
   inner.append(card, input, err);
-  inner.appendChild(h('h2', 'section-title', 'Of kies een plaatje'));
+  const covers = h('div', 'collection-grid');
+  for (const group of collections) {
+    const cover = artCard(group.title, group.puzzles[0].thumb, () => showCollection(group));
+    cover.append(h('small', '', group.puzzles.length + ' puzzels'));
+    covers.append(cover);
+  }
+  inner.append(h('h2', 'section-title', 'Collecties'), covers,
+    h('h2', 'section-title', 'Losse puzzels'));
 
   const grid = h('div', 'sample-grid');
   for (const s of SAMPLES) {
@@ -428,7 +499,7 @@ function showHome() {
 /* Picker                                                               */
 /* ------------------------------------------------------------------ */
 
-function showPicker(image: PuzzleImage, title = 'Eigen foto') {
+function showPicker(image: PuzzleImage, title = 'Eigen foto', goBack = showHome) {
   closeOverlays();
   const screen = h('div', 'screen picker');
   // Chosen once per visit to the picker, so the preview shows exactly the puzzle she will get.
@@ -438,7 +509,7 @@ function showPicker(image: PuzzleImage, title = 'Eigen foto') {
   const top = h('div', 'topbar');
   top.append(
     button('btn btn-back', `${ICON.back}Terug`, () => {
-      showHome();
+      goBack();
       freeImage(image);
     }),
     h('h2', '', 'Hoeveel stukjes?'),
@@ -611,7 +682,7 @@ function showPicker(image: PuzzleImage, title = 'Eigen foto') {
   });
   guardHistory();
   onBack = () => {
-    showHome();
+    goBack();
     freeImage(image);
   };
   updateArrows();

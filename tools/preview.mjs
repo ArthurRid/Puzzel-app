@@ -27,6 +27,12 @@ function bundle(file) {
       css.set(path, read(path));
       return '';
     })
+    .replace(/^import (\w+) from ['"](\.\/art\/\w+\.webp)['"];/gm, (_, name, src) => {
+      const target = join(dest, src);
+      mkdirSync(dirname(target), { recursive: true });
+      cpSync(resolve(dirname(file), src), target);
+      return 'const ' + name + ' = ' + JSON.stringify(src) + ';';
+    })
     .replace(/^import (\{[^}]*\}) from ['"](\.\.?\/[^'"]+)['"];/gm, (_, imports, src) => {
       const path = resolve(dirname(file), src.endsWith('.ts') ? src : src + '.ts');
       const name = bundle(path);
