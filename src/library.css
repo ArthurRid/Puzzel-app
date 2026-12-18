@@ -1,0 +1,46 @@
+:root { --nav-height:clamp(78px,10vh,110px); --pine:#234328; --rust:#ad421e }
+.bottom-nav,.resume-card {
+  position:fixed; z-index:5; color:var(--pine); background:#fff8e9;
+  border:1px solid #fffdf7; box-shadow:0 3px 14px #48260730, inset 0 0 20px #c28d4417;
+}
+.bottom-nav {
+  left:0; right:0; bottom:0; display:flex; border-radius:24px 24px 0 0;
+  height:calc(var(--nav-height) + var(--sab)); padding:0 var(--sar) var(--sab) var(--sal);
+}
+.bottom-nav button,.library-tabs button {
+  display:flex; flex:1; flex-direction:column; align-items:center; justify-content:center;
+  gap:3px; font-size:clamp(19px,3vw,30px); color:var(--pine); font-weight:750;
+  background:transparent; min-height:60px; padding:0; border:0;
+}
+.bottom-nav svg { width:clamp(32px,4.6vh,48px) }
+.bottom-nav [aria-current] { color:var(--rust) }
+.bottom-nav [aria-current] svg { background:var(--rust); border-radius:26%; color:#fff9ed }
+.bottom-nav [aria-current] rect { stroke:none }
+.resume-card {
+  bottom:calc(var(--nav-height) + var(--sab) + 14px); right:calc(3% + var(--sar));
+  padding:12px 20px 12px 12px; border-radius:26px; display:flex; align-items:center; gap:18px;
+  max-width:94%; width:clamp(285px,48%,430px); text-align:left; font-size:clamp(21px,3.8vw,33px);
+  font-weight:750; line-height:1.35; box-shadow:0 5px 22px #44250f47;
+}
+.resume-card img {width:clamp(72px,11vh,116px); aspect-ratio:1; object-fit:cover; border-radius:14px}
+.go,.delete-save {background:linear-gradient(#d86532,#ab3716); color:white; border-radius:50%; font: bold 46px/1 system-ui; width:60px;height:60px; display:grid;place-items:center; margin-left:auto}
+.go {padding-bottom:7px}
+.library-tabs {display:flex; align-items:center; margin:0 0 20px; gap:12px}
+.library-tabs button {color:#57634a; border-bottom:4px solid transparent; border-radius:0}
+.library-tabs [aria-pressed=true] {border-color:var(--rust);color:var(--pine)}
+.library-tabs .manage-saves {flex:0 0 auto; padding:0 12px; font-size:clamp(17px,2.4vw,23px);color:var(--rust)}
+.saved-grid { display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:clamp(12px,2vw,24px) }
+.saved-item,.puzzle-tile {position:relative}
+.puzzle-tile {display:block; width:100%; padding:0; border:0; border-radius:18px;overflow:hidden; box-shadow:var(--shadow);background:#fffaf0;color:var(--pine)}
+.puzzle-tile img {display:block;object-fit:cover;width:100%;aspect-ratio:1}
+.percent,.stats {font-weight:700; font-size:clamp(18px,3vw,28px); display:block}
+.percent {position:absolute;top:9px;right:9px;border-radius:20px;padding:3px 12px;color:white;background:#101b12ce}
+.stats {font-size:clamp(16px,2.6vw,24px);padding:10px 4px; font-variant-numeric:tabular-nums}
+.delete-save {display:none;position:absolute;top:5px;left:5px;border:2px solid white;padding:0}
+.editing .delete-save { display:grid }
+.save-error {position:fixed;z-index:1000;bottom:calc(12px + var(--sab));left:50%;transform:translateX(-50%);background:#852f16;color:white;padding:16px;border-radius:16px;width:min(92%,560px);font-size:20px}
+@media (orientation:landscape) and (min-width:880px) {.saved-grid {grid-template-columns:repeat(3,minmax(0,1fr))}}
+/* Avoid a transformed scrolling ancestor for the fixed navigation on iPad. */
+.screen.home {animation:none}
+.save-error[hidden] {display:none}
+.overlay:has(.dialog) {z-index:1100}

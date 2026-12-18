@@ -1,0 +1,146 @@
+// Node 24 + @napi-rs/canvas. Real engine and session, minimal DOM and in-memory write boundary.
+// tests/resume.cjs covers the actual browser and IndexedDB.
+import { createRequire, registerHooks, stripTypeScriptTypes } from 'node:module';
+import { readFileSync } from 'node:fs';
+import { strict as assert } from 'node:assert';
+import { setTimeout as wait } from 'node:timers/promises';
+const { createCanvas, Path2D, CanvasElement } = createRequire(import.meta.url)('@napi-rs/canvas');
+const src = new URL('../src/', import.meta.url).href;
+registerHooks({
+  resolve(specifier, context, next) {
+    if (context.parentURL?.startsWith(src) && specifier.startsWith('./')) specifier += '.ts';
+    return next(specifier, context);
+  },
+  load(url, context, next) {
+    if (!url.startsWith(src) || !url.endsWith('.ts')) return next(url, context);
+    const source = url === src + 'storage.ts' ? 'export const putSave = globalThis.writeTest;' :
+      stripTypeScriptTypes(readFileSync(new URL(url), 'utf8'), { mode: 'transform' });
+    return { format: 'module', source, shortCircuit: true };
+  },
+});
+const noop = () => {};
+const make = type => Object.assign(type === 'canvas' ? createCanvas(1,1) : {}, {
+  style: {}, appendChild: noop, remove: noop, addEventListener: noop,
+  removeEventListener: noop, setAttribute: noop,
+  getBoundingClientRect: () => ({ top: 0, left: 0, height: 0 }),
+});
+let persisted, images = 0, busy = false, fail = false;
+Object.assign(globalThis, {
+  Path2D, HTMLCanvasElement: CanvasElement,
+  window: Object.assign(new EventTarget(), { setTimeout }),
+  document: Object.assign(new EventTarget(), { createElement: make, body: make('body') }),
+  getComputedStyle: () => ({ position: 'relative' }),
+  ResizeObserver: class { observe() {} disconnect() {} },
+  requestAnimationFrame: () => 1, cancelAnimationFrame: noop,
+  async writeTest(record, image) {
+    assert.equal(busy, false, 'writes overlap');
+    busy = true;
+    await wait(5);
+    busy = false;
+    if (fail) throw new Error('test storage full');
+    if (image) { images++; assert.ok(image.size); }
+    assert.ok(record.thumb.size);
+    persisted = structuredClone(record);
+  },
+});
+const { Game } = await import('../src/game.ts');
+const { Session } = await import('../src/session.ts');
+const image = createCanvas(640, 480);
+image.getContext('2d').fillRect(50, 20, 200, 150);
+const info = { title: 'Test', cols: 6, rows: 6, seed: 7777, cuteId: 'kat' };
+const stage = Object.assign(make('div'), { clientWidth: 820, clientHeight: 1030 });
+let moves = 0, session, failed = false;
+const options = { ...info, image, onMove(board) { moves++; session.save(board); },
+  onCuteFound: noop, onNearlyDone: noop, onComplete: noop };
+const status = value => { failed = value; };
+let game = new Game(stage, options);
+session = new Session(image, info, game.snapshot(), undefined, status);
+function tap([clientX, clientY]) {
+  const pointer = { clientX, clientY, pointerId: 1, isPrimary: true, button: 0 };
+  game.onDown(pointer);
+  game.onUp(pointer);
+}
+function place(id, dx = 0, dy = 0) {
+  tap(game._trayPoint(id));
+  assert.equal(game._info().selected, id);
+  const [x,y] = game._homePoint(id);
+  const k = game._info().cellPx;
+  tap([x + dx * k, y + dy * k]);
+}
+place(3);
+place(0, 1, 2);
+place(1, 1, 2);
+assert.equal(moves, 3);
+assert.deepEqual(game.snapshot().locked, [3]);
+assert.equal(game.snapshot().loose.length, 2);
+assert.equal(game._info().groups.length, 1);
+assert.ok(await session.save());
+assert.deepEqual(persisted.board, game.snapshot());
+assert.equal(images, 1);
+assert.equal(persisted.done, false);
+document.hidden = true;
+document.dispatchEvent(new Event('visibilitychange'));
+const paused = session.time();
+await wait(15);
+assert.equal(session.time(), paused);
+session.close();
+game.destroy();
+document.hidden = false;
+console.log('PASS tap placement, joined group, save queue, image encoding, pause');
+Object.assign(stage, { clientWidth: 1180, clientHeight: 700 });
+game = new Game(stage, { ...options, resume: persisted.board });
+assert.deepEqual(game.snapshot(), persisted.board);
+assert.equal(moves, 3);
+session = new Session(image, info, game.snapshot(), persisted, status);
+assert.ok(session.time() >= paused);
+assert.ok(await session.save());
+fail = true;
+game.tidy();
+assert.equal(await session.save(), false);
+assert.equal(failed, true);
+assert.equal(persisted.board.loose.length, 2);
+fail = false;
+assert.ok(await session.save());
+assert.equal(failed, false);
+assert.equal(persisted.board.loose.length, 0);
+console.log('PASS resume across orientation, failed save preserves old progress, retry');
+const stable = game.snapshot();
+const [tx, ty] = game._trayPoint(4);
+const pointer = { pointerId: 1, isPrimary: true, button: 0, clientX: tx, clientY: ty };
+game.onDown(pointer);
+game.onMove({ ...pointer, clientY: ty - 50 });
+game.onMove({ ...pointer, clientX: 320, clientY: 210 });
+assert.equal(game._info().mode, 'drag');
+assert.deepEqual(game.snapshot(), stable);
+window.dispatchEvent(new Event('blur'));
+assert.equal(game._info().mode, 'none');
+assert.equal(game.snapshot().loose[0].id, 4);
+await wait(15);
+assert.deepEqual(persisted.board, game.snapshot());
+console.log('PASS stable mid-drag state and automatic save on interrupted drag');
+game._solveAllBut(1, [2]);
+place(2);
+assert.ok(await session.save());
+assert.equal(persisted.done, true);
+assert.equal(persisted.board.locked.length, 37);
+assert.equal(images, 1);
+const end = session.time();
+await wait(10);
+assert.equal(session.time(), end);
+assert.throws(() => new Game(stage, { ...options, resume: persisted.board }));
+session.close();
+game.destroy();
+console.log('PASS final placement, 37 pieces, no time drift, completed save rejected for resume');
+const big = { ...options, rows: 20, cols: 20, onMove: noop };
+game = new Game(stage, big);
+place(0);
+const snap = game.snapshot();
+assert.deepEqual(snap.locked, [0]);
+assert.equal(snap.tray.length, 400);
+game.destroy();
+game = new Game(stage, { ...big, resume: snap });
+assert.deepEqual(game.snapshot(), snap);
+game.destroy();
+snap.tray[1] = snap.tray[0];
+assert.throws(() => new Game(stage, { ...big, resume: snap }));
+console.log('PASS 401-piece round trip and duplicate-piece rejection');

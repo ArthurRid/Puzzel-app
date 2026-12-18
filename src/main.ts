@@ -1,5 +1,8 @@
 /// <reference types="vite/client" />
 import './style.css';
+import './library.css';
+import { Session, duration } from './session';
+import { getImage, listSaves, removeSave, type Save } from './storage';
 import { sfx, soundEnabled, setSoundEnabled } from './audio';
 import { CUTE_SHAPES } from './shapes';
 import { Game, cropFor, gridFor, previewLines, type PuzzleImage } from './game';
@@ -161,7 +164,7 @@ function toCanvas(src: CanvasImageSource, w: number, h: number): HTMLCanvasEleme
   return c;
 }
 
-async function loadPhoto(file: File): Promise<HTMLCanvasElement> {
+async function loadPhoto(file: Blob): Promise<HTMLCanvasElement> {
   if ('createImageBitmap' in window) {
     try {
       const bmp = await createImageBitmap(file, { imageOrientation: 'from-image' });
@@ -217,7 +220,7 @@ function savedCountIndex() {
 let current: HTMLElement | null = null;
 let game: Game | null = null;
 let cleanup: (() => void) | null = null;
-/* What a back swipe / back button does on the current screen (picker: home; game: ask first). */
+/* Back navigation is screen-specific. A running puzzle must finish saving first. */
 let onBack: (() => void) | null = null;
 /* Bumped on every screen change, so async work (like starting a game) can see it was cancelled. */
 let screenGen = 0;
@@ -245,6 +248,107 @@ function closeOverlays() {
 /* Home                                                                 */
 /* ------------------------------------------------------------------ */
 
+function navigation(screen: HTMLElement, library: boolean) {
+  const nav = h('nav', 'bottom-nav');
+  const icon = (path: string) => `<svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2" width="28" height="28" rx="7"/>${path}</svg>`;
+  const home = button('nav-home', icon('<circle cx="21" cy="10" r="2"/><path d="M5 23l8-10 6 7 3-3 5 6"/>')+'Galerij', () => { if (library) showHome(); });
+  const mine = button('nav-library', icon('<circle cx="16" cy="11" r="5"/><path d="M7 25a9 7 0 0 1 18 0Z"/>')+'Mijn puzzels', () => showLibrary());
+  (library ? mine : home).setAttribute('aria-current','page');
+  nav.append(home,mine);
+  screen.append(nav);
+}
+
+function tile(save: Save, floating: boolean, library: boolean) {
+  const count = save.cols * save.rows + 1;
+  const percent = Math.floor(100 * save.board.locked.length / count) + '%';
+  const stats = save.done ? count + ' stukjes · ' + duration(save.elapsed) : percent;
+  const url = URL.createObjectURL(save.thumb);
+  leaveHooks.add(() => URL.revokeObjectURL(url));
+  const img = h('img');
+  img.alt = '';
+  img.loading = 'lazy';
+  img.src = url;
+  const b = button(floating ? 'resume-card' : 'puzzle-tile', '', async () => {
+    const gen = screenGen;
+    b.disabled = true;
+    try {
+      const blob = await getImage(save.id);
+      const image = await loadPhoto(blob);
+      if (gen !== screenGen) return freeImage(image);
+      if (save.done) showPicker(image, save.title);
+      else await startGame(image, {cols:save.cols, rows:save.rows}, save.seed, save.cuteId, save.title, save, library);
+    } catch {
+      if (gen === screenGen) alert('Deze puzzel kon niet worden geopend. Probeer het opnieuw.');
+    } finally { b.disabled = false; }
+  }, (save.done ? 'Opnieuw spelen' : 'Verder puzzelen') + ' · ' + save.title + ' · ' + stats);
+  b.append(img);
+  if (floating) b.append(h('span','', 'Bezig<br>'+percent), h('span','go','›'));
+  else b.append(h('span', save.done ? 'stats' : 'percent', stats));
+  return b;
+}
+
+async function latest(screen: HTMLElement) {
+  try {
+    const save = (await listSaves()).find(s => !s.done);
+    if (screen === current && save) screen.append(tile(save,true,false));
+  } catch {
+    if (screen === current) screen.querySelector('.home-inner')?.append(h('p','', 'Opgeslagen puzzels zijn nu niet beschikbaar.'));
+  }
+}
+
+async function showLibrary(done = false) {
+  closeOverlays();
+  const screen = h('div', 'screen home scroll library');
+  const inner = h('div','home-inner');
+  screen.append(inner);
+  inner.append(h('div','brand','<h1>Mijn puzzels</h1>'));
+  const tabs = h('div','library-tabs');
+  const active = button('tab-busy','Bezig', () => showLibrary());
+  const complete = button('tab-done','Voltooid', () => showLibrary(true));
+  active.setAttribute('aria-pressed',String(!done));
+  complete.setAttribute('aria-pressed',String(done));
+  tabs.append(active,complete);
+  const grid = h('div','saved-grid');
+  const note = h('p','library-note','Even geduld…');
+  note.setAttribute('role','status');
+  inner.append(tabs,grid,note);
+  navigation(screen,true);
+  show(screen);
+  guardHistory();
+  onBack = () => { if (!document.querySelector('.overlay')) showHome(); else guardHistory(); };
+  try {
+    const items = (await listSaves()).filter(s => s.done === done);
+    if (current !== screen) return;
+    if (!items.length) {
+      note.textContent = done ? 'Hier komen je voltooide puzzels.' : 'Je hebt nog geen puzzels om verder te spelen.';
+      inner.append(button('btn btn-primary','Kies een puzzel',showHome));
+      return;
+    }
+    note.remove();
+    for (const save of items) {
+      const item = h('div','saved-item');
+      const remove = button('delete-save','×', async () => {
+        if (!await confirmModal('Puzzel verwijderen?', 'Verwijderen','Annuleren') || current !== screen) return;
+        try {
+          await removeSave(save.id);
+          if (current === screen) showLibrary(done);
+        } catch { alert('Verwijderen is niet gelukt.'); }
+      }, 'Verwijder ' + save.title);
+      item.append(tile(save,false,true), remove);
+      grid.append(item);
+    }
+    const edit = button('manage-saves','Beheer', () => {
+      const editing = grid.classList.toggle('editing');
+      edit.textContent = editing ? 'Klaar' : 'Beheer';
+      grid.querySelectorAll('button.puzzle-tile').forEach(b => (b as HTMLButtonElement).disabled = editing);
+    });
+    tabs.append(edit);
+  } catch {
+    note.textContent = 'Je puzzels konden niet worden geladen.';
+    inner.append(button('btn btn-primary','Opnieuw proberen', () => showLibrary(done)));
+  }
+}
+
 function showHome() {
   closeOverlays();
   const screen = h('div', 'screen home scroll');
@@ -252,9 +356,9 @@ function showHome() {
   screen.appendChild(inner);
 
   const brand = h('div', 'brand');
-  brand.innerHTML = `<span class="brand-icon">${PIECE_ICON}</span><h1>Puzzeltijd</h1>`;
+  brand.innerHTML = `<h1>Puzzeltijd</h1>`;
   inner.appendChild(brand);
-  inner.appendChild(h('p', 'subtitle', 'Kies een mooie foto en maak er rustig een puzzel van.'));
+
 
   const input = h('input');
   input.type = 'file';
@@ -264,14 +368,14 @@ function showHome() {
   const err = h('p', 'error-note');
   const card = button(
     'photo-card',
-    `<span class="pc-icon">${ICON.photo}</span><span><span class="pc-title">Kies een foto</span><span class="pc-sub">Uit je eigen fotoalbum</span></span>`,
+    `<span class="pc-icon">${ICON.photo}</span><span><span class="pc-title">Kies een foto</span></span>`,
     () => {
       err.classList.remove('show');
       input.value = '';
       input.click();
     },
   );
-  const sub = card.querySelector('.pc-sub')!;
+  const sub = card.querySelector('.pc-title')!;
 
   input.addEventListener('change', async () => {
     const file = input.files?.[0];
@@ -280,12 +384,12 @@ function showHome() {
     card.disabled = true;
     try {
       const img = await loadPhoto(file);
-      showPicker(img);
+      if (current === screen) showPicker(img); else freeImage(img);
     } catch {
       err.textContent = 'Deze foto kon niet worden geopend. Probeer een andere.';
       err.classList.add('show');
     } finally {
-      sub.textContent = 'Uit je eigen fotoalbum';
+      sub.textContent = 'Kies een foto';
       card.disabled = false;
     }
   });
@@ -295,10 +399,10 @@ function showHome() {
 
   const grid = h('div', 'sample-grid');
   for (const s of SAMPLES) {
-    const b = button('sample', '', () => showPicker(drawSample(s.id)), s.title);
+    const b = button('sample', '', () => showPicker(drawSample(s.id), s.title), s.title);
     const ph = h('div', 'thumb-ph');
     b.appendChild(ph);
-    b.appendChild(h('span', '', s.title));
+    b.title = s.title;
     grid.appendChild(b);
     // Draw thumbnails after first paint so the home screen appears instantly.
     requestAnimationFrame(() => {
@@ -311,7 +415,9 @@ function showHome() {
     });
   }
   inner.appendChild(grid);
+  navigation(screen,false);
   show(screen);
+  void latest(screen);
   dropGuard(); // home is the first page: a back press here behaves normally again
 }
 
@@ -319,7 +425,7 @@ function showHome() {
 /* Picker                                                               */
 /* ------------------------------------------------------------------ */
 
-function showPicker(image: PuzzleImage) {
+function showPicker(image: PuzzleImage, title = 'Eigen foto') {
   closeOverlays();
   const screen = h('div', 'screen picker');
   // Chosen once per visit to the picker, so the preview shows exactly the puzzle she will get.
@@ -489,7 +595,7 @@ function showPicker(image: PuzzleImage) {
   ro2.observe(track);
 
   const start = button('btn btn-primary start-btn', `${ICON.play}Start`, () =>
-    startGame(image, grids[index], seed, cuteId),
+    startGame(image, grids[index], seed, cuteId, title),
   );
 
   screen.append(top, wrap, row, start);
@@ -514,19 +620,27 @@ function showPicker(image: PuzzleImage) {
 /* Game                                                                 */
 /* ------------------------------------------------------------------ */
 
-async function startGame(image: PuzzleImage, grid: { cols: number; rows: number }, seed: number, cuteId: string) {
+async function startGame(image: PuzzleImage, grid: { cols: number; rows: number }, seed: number, cuteId: string, title: string, saved?: Save, library = false) {
   // 1. Overlay first, and let it paint. It has its own Terug, which cancels the start.
   document.querySelectorAll('.preparing').forEach((el) => el.remove()); // a double tap on Start
   const prep = h('div', 'preparing', `${PIECE_ICON}<div>Even voorbereiden…</div>`);
   let cancelled = false;
   let myGen = screenGen; // the picker's, then the game screen's
   let built = false;
+  let finished = false;
+  let session: Session | undefined;
+  function returnToList() {
+    if (library && !finished) showLibrary(); else showHome();
+    freeImage(image);
+  }
   const bCancel = button('btn btn-back prep-back', `${ICON.back}Terug`, () => {
     if (cancelled) return;
     cancelled = true;
     fadeOutRemove(prep, 300);
     // If the game screen is already built underneath, leave it (this destroys the game).
-    if (built && screenGen === myGen) showPicker(image);
+    if (built && screenGen === myGen) {
+      if (saved) returnToList(); else showPicker(image,title);
+    } else if (saved) freeImage(image);
   });
   prep.appendChild(bCancel);
   document.body.appendChild(prep);
@@ -537,6 +651,7 @@ async function startGame(image: PuzzleImage, grid: { cols: number; rows: number 
   await nextFrame();
   await wait(30);
   if (stale()) {
+    if (saved && !cancelled) freeImage(image);
     prep.remove();
     return;
   }
@@ -549,7 +664,7 @@ async function startGame(image: PuzzleImage, grid: { cols: number; rows: number 
 
   let previewOn = false;
   let edgesOn = false;
-  let finished = false;
+
   let celebrating = false;
 
   const tool = (cls: string, icon: string, word: string, fn: () => void) =>
@@ -696,24 +811,31 @@ async function startGame(image: PuzzleImage, grid: { cols: number; rows: number 
     paintCoach();
   }
 
-  function leave(to: 'home' | 'picker') {
-    if (to === 'home') {
-      showHome();
-      freeImage(image);
-    } else showPicker(image);
-  }
-
-  let asking = false;
-  async function askStop() {
-    if (finished) return leave('picker');
-    if (asking) return;
-    asking = true;
-    const yes = await confirmModal('Wil je stoppen met deze puzzel?', 'Ja, stoppen', 'Nee, verder');
-    asking = false;
-    if (yes && current === screen) leave('picker');
+  const error = button('save-error', 'Opslaan mislukt. Tik om opnieuw te proberen.', () => session?.save());
+  error.hidden = true;
+  error.setAttribute('role','alert');
+  screen.append(error);
+  let leaving = false;
+  async function askStop(replay = false) {
+    if (leaving || !session || (celebrating && !finished)) return;
+    leaving = true;
+    screen.style.pointerEvents = 'none';
+    const ok = await session.save();
+    if (current !== screen) return;
+    if (!ok && !await confirmModal('Opslaan mislukt. Toch stoppen?', 'Zonder opslaan','Verder puzzelen',
+      'De laatste zetten kunnen verloren gaan. Controleer de vrije ruimte op je iPad.')) {
+      leaving = false;
+      screen.style.pointerEvents = '';
+      return;
+    }
+    if (current !== screen) return;
+    if (replay) showPicker(image,title);
+    else returnToList();
   }
 
   show(screen, () => {
+    session?.close();
+    prep.remove();
     clearTimeout(offTimer);
     window.removeEventListener('pointerdown', offTap, true);
     window.removeEventListener('pointerup', swallow, true);
@@ -724,14 +846,12 @@ async function startGame(image: PuzzleImage, grid: { cols: number; rows: number 
   });
   myGen = screenGen;
   built = true;
-  // Back swipe / back button: during play ask first; during the celebration do nothing; on the
-  // Gefeliciteerd panel it simply means "Andere foto" (nothing is lost any more).
   guardHistory();
   onBack = () => {
-    if (finished) return leave('home');
-    guardHistory(); // stay on the puzzle
-    if (celebrating || document.querySelector('.overlay')) return;
-    askStop();
+    guardHistory();
+    if (!session) { bCancel.click(); return; }
+    if (!finished && document.querySelector('.overlay')) return;
+    void askStop();
   };
   await nextFrame();
   if (stale()) return; // cancelled while the screen was being built: show() was already undone
@@ -739,6 +859,8 @@ async function startGame(image: PuzzleImage, grid: { cols: number; rows: number 
   const { cols, rows } = grid;
   try {
     game = new Game(stage, {
+      resume: saved?.board,
+      onMove(board) { void session?.save(board); },
       image,
       cols,
       rows,
@@ -784,13 +906,14 @@ async function startGame(image: PuzzleImage, grid: { cols: number; rows: number 
         paintCoach();
         storeSet(GAMES_KEY, String(Number(storeGet(GAMES_KEY) || 0) + 1));
         // Let her admire the framed picture for a moment first.
-        later(() => showComplete(image, stage, grid), 1200);
+        later(() => showComplete(image, stage, grid, session?.time(), askStop), 1200);
       },
     });
   } catch (e) {
     console.error(e);
     prep.remove();
-    showPicker(image);
+    if (saved) returnToList(); else showPicker(image,title);
+    alert('De puzzel kon niet worden geopend.');
     return;
   }
   if (progNum.textContent === '…') setProgress(0, game.piecesLeft());
@@ -800,8 +923,10 @@ async function startGame(image: PuzzleImage, grid: { cols: number; rows: number 
   const left = 600 - (performance.now() - t0);
   if (left > 0) await wait(left);
   await nextFrame(); // let a Terug tap that came in during the build be handled first
-  if (cancelled) return;
+  if (stale() || !game) return;
   cancelled = true; // too late to cancel: the game's own Terug takes over
+  session = new Session(image,{cols,rows,seed,cuteId,title},game.snapshot(),saved,
+    failed => { error.hidden = !failed; });
   fadeOutRemove(prep, 450);
 }
 
@@ -843,16 +968,16 @@ window.addEventListener('popstate', () => {
 /* Overlays                                                             */
 /* ------------------------------------------------------------------ */
 
-function confirmModal(question: string, yes: string, no: string): Promise<boolean> {
+function confirmModal(question: string, yes: string, no: string, detail = 'Je puzzel gaat dan verloren.'): Promise<boolean> {
   return new Promise((resolve) => {
     const ov = h('div', 'overlay');
     const dlg = h('div', 'dialog');
     dlg.setAttribute('role', 'alertdialog');
     dlg.appendChild(h('h2', '', question));
-    dlg.appendChild(h('p', '', 'Je puzzel gaat dan verloren.'));
+    dlg.appendChild(h('p', '', detail));
     const acts = h('div', 'actions');
     const done = (v: boolean) => {
-      fadeOutRemove(ov);
+      ov.remove();
       resolve(v);
     };
     const bNo = button('btn btn-primary', no, () => done(false));
@@ -895,19 +1020,20 @@ function boardRect(stage: HTMLElement, cols: number, rows: number): { x: number;
   }
 }
 
-function showComplete(image: PuzzleImage, stage?: HTMLElement, grid?: { cols: number; rows: number }) {
+function showComplete(image: PuzzleImage, stage?: HTMLElement, grid?: { cols: number; rows: number }, elapsed?:number, exit?:(replay?:boolean)=>void) {
   if (document.querySelector('.overlay.complete')) return;
   const ov = h('div', 'overlay complete');
   const panel = h('div', 'sheet');
   panel.setAttribute('role', 'dialog');
   panel.innerHTML = `<span class="medal">${MEDAL_ICON}</span><div class="sheet-text"><h2>Gefeliciteerd!</h2></div>`;
   const p = h('p');
-  p.textContent = CHEERS[Math.floor(Math.random() * CHEERS.length)];
+  p.textContent = grid && elapsed !== undefined ? (grid.cols * grid.rows + 1) + ' stukjes · ' + duration(elapsed) : CHEERS[Math.floor(Math.random() * CHEERS.length)];
   panel.querySelector('.sheet-text')!.appendChild(p);
   const acts = h('div', 'actions');
   acts.append(
-    button('btn btn-primary', 'Nog een keer', () => showPicker(image)),
+    button('btn btn-primary', 'Nog een keer', () => exit ? exit(true) : showPicker(image)),
     button('btn btn-warm', `${ICON.photo}Andere foto`, () => {
+      if (exit) return exit(false);
       showHome();
       freeImage(image);
     }),

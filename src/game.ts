@@ -22,7 +22,16 @@ export { cropFor };
 
 export type PuzzleImage = HTMLCanvasElement | ImageBitmap; // max 2048px on the long side
 
+/** Board cells stay meaningful across screen sizes. Loose ids are back-to-front. */
+export interface BoardState {
+  locked: number[];
+  tray: number[];
+  loose: { id: number; group: number; x: number; y: number }[];
+}
+
 export interface GameOptions {
+  resume?: BoardState;
+  onMove?(state: BoardState): void;
   image: PuzzleImage;
   cols: number;
   rows: number;
@@ -103,9 +112,9 @@ const MIN_SPRITE_BUDGET = 40 * MB; // never below this for the sprites (fit-scal
 const BG_SCALE = 0.25; // the background is only soft gradients: cached at quarter resolution, scaled up
 const EDGE_PAN = 48;
 const RECESS_M = 24; // px around the board bed for its soft edge // px band at the play-area edges that scrolls the zoomed board while dragging
-const BG_TOP = '#f1e6d4';
-const BG_BOTTOM = '#e7d6bd';
-const CONFETTI = ['#e07a5f', '#f2cc8f', '#81b29a', '#f4a261', '#e9c46a', '#d4a373', '#c97c5d', '#fff3e0'];
+const BG_TOP = '#f7eedc';
+const BG_BOTTOM = '#e7d7b8';
+const CONFETTI = ['#bd512d', '#f2cc8f', '#739258', '#f4a261', '#e9c46a', '#365336', '#c97c5d', '#fff3e0'];
 
 const easeOut = (k: number) => 1 - Math.pow(1 - k, 3);
 const clamp = (v: number, a: number, b: number) => Math.max(a, Math.min(b, v));
@@ -148,6 +157,7 @@ export class Game {
   private pieces: PieceRT[] = [];
   private groups = new Map<number, number[]>();
   private nextGroup = 1;
+  private beforeDrag: BoardState | null = null;
   private z: number[] = []; // loose piece ids, bottom to top
   private tray: number[] = []; // all tray piece ids, in order
   private settling: number[] = [];
@@ -273,7 +283,6 @@ export class Game {
     } as Partial<CSSStyleDeclaration>);
     (this.canvas.style as any).webkitTouchCallout = 'none';
     if (getComputedStyle(stage).position === 'static') stage.style.position = 'relative';
-    stage.appendChild(this.canvas);
     this.ctx = this.canvas.getContext('2d')!;
 
     for (const g of this.geom.pieces) {
@@ -287,6 +296,8 @@ export class Game {
       [order[i], order[j]] = [order[j], order[i]];
     }
     this.tray = order;
+    if (opts.resume) this.restore(opts.resume);
+    stage.appendChild(this.canvas);
 
     this.layout();
     this.bake();
@@ -311,12 +322,76 @@ export class Game {
     if (import.meta.env?.DEV) (window as any).__game = this;
     this.invalidate();
     queueMicrotask(() => {
-      if (!this.destroyed) this.reportProgress();
+      if (this.destroyed) return;
+      this.reportProgress();
+      if (this.tray.length < this.pieces.length) this.firstMove();
     });
   }
 
   // -------------------------------------------------------------------------
   // public API
+
+  /** Keep transient finger positions, canvas resources and animations out of saves. */
+  snapshot(): BoardState {
+    if (this.beforeDrag) {
+      const { locked, tray, loose } = this.beforeDrag;
+      return { locked: locked.slice(), tray: tray.slice(), loose: loose.map(p => ({ ...p })) };
+    }
+    return {
+      locked: this.pieces.filter(p => p.state === 'locked').map(p => p.g.id),
+      tray: this.tray.slice(),
+      loose: this.z.map(id => {
+        const { group, x, y } = this.pieces[id];
+        return { id, group, x, y };
+      }),
+    };
+  }
+
+  private commitMove() {
+    this.beforeDrag = null;
+    this.opts.onMove?.(this.snapshot());
+  }
+
+  /** Reconstruct without playing sounds or firing placement and completion events. */
+  private restore({ locked, tray, loose }: BoardState) {
+    const n = this.pieces.length;
+    if (!Array.isArray(locked) || !Array.isArray(tray) || !Array.isArray(loose) ||
+        locked.length + tray.length + loose.length !== n || locked.length === n) {
+      throw new Error('Invalid puzzle size or completed puzzle');
+    }
+    const seen = new Set<number>();
+    const take = (id: number) => {
+      if (!Number.isInteger(id) || id < 0 || id >= n || seen.has(id)) throw new Error('Invalid piece id');
+      seen.add(id);
+      return this.pieces[id];
+    };
+    for (const id of tray) take(id);
+    this.tray = tray.slice();
+    for (const id of locked) take(id).state = 'locked';
+    for (const { id, group, x, y } of loose) {
+      const p = take(id);
+      if (!Number.isInteger(group) || group <= 0 || group > 0x7fffffff ||
+          !Number.isFinite(x) || !Number.isFinite(y) || Math.abs(x) > 10000 || Math.abs(y) > 10000) {
+        throw new Error('Invalid piece position or group');
+      }
+      const members = this.groups.get(group) ?? [];
+      if (members.length) {
+        const first = this.pieces[members[0]];
+        const dx = x - p.g.bx - (first.x - first.g.bx);
+        const dy = y - p.g.by - (first.y - first.g.by);
+        if (Math.hypot(dx, dy) > 0.0001) throw new Error('Misaligned piece group');
+      }
+      p.state = 'loose';
+      p.group = group;
+      p.x = x;
+      p.y = y;
+      members.push(id);
+      this.groups.set(group, members);
+      this.nextGroup = Math.max(this.nextGroup, group + 1);
+      this.z.push(id);
+    }
+    this.nearlyFired = n - locked.length <= 3;
+  }
 
   setPreview(on: boolean) {
     this.preview = on;
@@ -385,6 +460,7 @@ export class Game {
     this.trayChanged();
     this.z = [];
     this.groups.clear();
+    this.commitMove();
     sfx.plop();
     this.invalidate();
   }
@@ -1439,6 +1515,7 @@ export class Game {
       this.panVX = this.panVY = 0;
       const id = this.hitLoose(x, y);
       if (id !== null) {
+        this.beforeDrag = this.snapshot();
         this.startDrag(this.pieces[id].group, x, y, false);
       } else {
         this.mode = this.selected !== null ? 'tapPlace' : 'empty';
@@ -1466,6 +1543,7 @@ export class Game {
         p.x = px;
         p.y = py;
       }
+      this.beforeDrag = null;
       this.dragGroup = -1;
       this.dragFromTray = false;
     } else if (this.mode !== 'empty' && this.mode !== 'tapPlace' && this.mode !== 'pan') return false;
@@ -1535,11 +1613,17 @@ export class Game {
     this.dragHigh = false;
     this.dragStart = [];
     const [cx, cy] = this.toCell(x, y);
-    for (const id of this.groups.get(gid)!) {
+    // A just-joined group can have different animation offsets per piece.
+    // Keep it rigid even if picked up mid-glide.
+    const members = this.groups.get(gid)!;
+    const anchor = this.pieces[members[0]];
+    const [vx, vy] = this.visual(anchor, now());
+    const shiftX = vx - anchor.x;
+    const shiftY = vy - anchor.y;
+    for (const id of members) {
       const p = this.pieces[id];
-      const [vx, vy] = this.visual(p, now());
-      p.x = vx;
-      p.y = vy;
+      p.x += shiftX;
+      p.y += shiftY;
       p.at0 = 0;
       p.ox = p.oy = 0;
       p.dx = p.x - cx;
@@ -1644,6 +1728,7 @@ export class Game {
   };
 
   private pullOut(id: number, x: number, y: number) {
+    this.beforeDrag = this.snapshot();
     clearTimeout(this.holdTimer);
     // the board stops where it is: she is aiming now
     this.anim = null;
@@ -1759,7 +1844,10 @@ export class Game {
     if (this.pointerId === null) return;
     if (this.mode === 'drag' && this.groups.has(this.dragGroup)) {
       if (this.dragFromTray && this.lastY >= this.trayTop()) this.toTray(this.dragGroup, this.lastX, this.lastY);
-      else this.clampGroup(this.dragGroup, true, true);
+      else {
+        this.clampGroup(this.dragGroup, true, true);
+        this.commitMove();
+      }
     }
     this.trayVel = 0;
     this.panVX = this.panVY = 0;
@@ -1836,6 +1924,7 @@ export class Game {
     }
     this.trayChanged();
     this.groups.delete(gid);
+    this.commitMove();
     sfx.plop();
   }
 
@@ -1889,9 +1978,10 @@ export class Game {
       }
       if (!joined) {
         this.clampGroup(gid, true, true);
-        return;
+        break;
       }
     }
+    this.commitMove();
   }
 
   private lockGroup(gid: number) {
@@ -1920,6 +2010,7 @@ export class Game {
   }
 
   private afterLock() {
+    this.commitMove();
     const left = this.piecesLeft();
     this.reportProgress();
     if (left <= 3 && left > 0 && !this.nearlyFired) {
