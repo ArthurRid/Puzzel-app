@@ -159,6 +159,7 @@ export class Game {
   private z: number[] = []; // loose piece ids, bottom to top
   private tray: number[] = []; // all tray piece ids, in order
   private settling: number[] = [];
+  private snapLight: { id: number; start: number } | null = null;
 
   // layout (CSS px)
   private W = 0;
@@ -1782,6 +1783,10 @@ export class Game {
     }
     if (e.pointerId !== this.pointerId) return;
     const [x, y] = this.local(e);
+    // A quick release can be ahead of the last delivered pointermove.
+    if ((this.mode === 'drag' || this.mode === 'press') && (x !== this.lastX || y !== this.lastY)) {
+      this.onMove(e);
+    }
     const tap = this.moved < 12;
     switch (this.mode) {
       case 'press':
@@ -1959,7 +1964,8 @@ export class Game {
 
   /** Snap a group to the board or to neighbours, repeatedly, until nothing changes. */
   private settle(gid: number) {
-    const tol = Math.max(0.4, 30 / this.cellPx);
+    // Keep an easy target without reaching into the next cell on dense puzzles.
+    const tol = clamp(30 / this.cellPx, 0.4, 0.5);
     let joinedAny = false;
     for (let guard = 0; guard < 50; guard++) {
       const members = this.groups.get(gid);
@@ -2019,6 +2025,9 @@ export class Game {
       else this.paintLocked(p);
       if (p.g.isSpecial) special = true;
       if (this.hintId === id) this.hintId = null;
+    }
+    if (!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
+      this.snapLight = { id: members[0], start: now() };
     }
     if (members.length >= 3 && this.piecesLeft() > 0) sfx.reward();
     else sfx.snap();
@@ -2183,6 +2192,35 @@ export class Game {
       else {
         // painted into the lock layer just now; draw it again so this frame is right
         this.drawLocked();
+      }
+    }
+
+    if (this.snapLight) {
+      const elapsed = t - this.snapLight.start;
+      if (elapsed >= 360) this.snapLight = null;
+      else {
+        const g = this.pieces[this.snapLight.id].g;
+        ctx.save();
+        ctx.translate(this.boardX + g.cx * cp, this.boardY + g.cy * cp);
+        ctx.fillStyle = '#fffbe3';
+        ctx.shadowColor = '#ffc04b';
+        ctx.shadowBlur = 6;
+        for (const [x, y, delay] of [[0, 0, 0], [-0.29, -0.22, 38], [0.26, 0.24, 70]]) {
+          const phase = clamp((elapsed - delay) / 290, 0, 1);
+          const light = Math.sin(Math.PI * phase);
+          const r = Math.min(16, cp * 0.18) * light;
+          ctx.globalAlpha = light;
+          ctx.beginPath();
+          const cx = x * cp, cy = y * cp;
+          ctx.moveTo(cx, cy - r);
+          ctx.quadraticCurveTo(cx, cy, cx + r, cy);
+          ctx.quadraticCurveTo(cx, cy, cx, cy + r);
+          ctx.quadraticCurveTo(cx, cy, cx - r, cy);
+          ctx.quadraticCurveTo(cx, cy, cx, cy - r);
+          ctx.fill();
+        }
+        ctx.restore();
+        busy = true;
       }
     }
 
