@@ -44,8 +44,8 @@ async function run(browser) {
   await page.goto(process.env.BASE_URL || 'http://localhost:4173');
   assert.equal(await el('.art-tile').count(), 46);
   await tap('.nav-sets');
-  assert.equal(await el('.set-card').count(), 4);
-  for (const [i, count] of [14,10,10,12].entries()) {
+  assert.equal(await el('.set-card').count(), 12);
+  for (const [i, count] of [14,10,10,12,12,8,8,8,8,8,4,6].entries()) {
     await el('.set-card').nth(i).tap();
     assert.equal(await el('.art-tile').count(), count);
     await tap('.set-back');

@@ -259,8 +259,8 @@ function navigation(screen: HTMLElement, library: boolean) {
   const icon = (path: string) => `<svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2" width="28" height="28" rx="7"/>${path}</svg>`;
   const home = button('nav-home', icon('<circle cx="21" cy="10" r="2"/><path d="M5 23l8-10 6 7 3-3 5 6"/>')+'Galerij', () => { browse(0); });
   const mine = button('nav-library', icon('<circle cx="16" cy="11" r="5"/><path d="M7 25a9 7 0 0 1 18 0Z"/>')+'Mijn puzzels', () => showLibrary());
-  const sets = button('nav-sets',icon('<path d="M8 9h16v6H8zM8 20h16M8 24h10"/>')+'Collecties',() => browse(0,true));
-  const daily = button('nav-day',icon('<path d="M3 10h26M10 15l5 6 8-8"/>')+'Dagelijks',dailyPuzzle);
+  const sets = button('nav-sets',svg('<rect x="6" y="3" width="15" height="17" rx="3"/><path d="M3 6v12a4 4 0 0 0 4 4h10M13.5 7l1.3 2.8 3 .4-2.2 2.1.5 3-2.6-1.4-2.7 1.4.5-3-2.2-2.1 3-.4z"/>')+'Collecties',() => browse(0,true));
+  const daily = button('nav-day',svg('<path d="M8 5H5a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-3M8 12l3 3 5-5"/><rect x="8" y="2" width="8" height="5" rx="2"/>')+'Dagelijks',dailyPuzzle);
   (library ? mine : overview ? sets : home).setAttribute('aria-current','page');
   nav.append(home,sets,daily,mine);
   screen.append(nav);
@@ -290,7 +290,7 @@ function tile(save: Save, floating: boolean, library: boolean) {
     } finally { b.disabled = false; }
   }, (save.done ? 'Opnieuw spelen' : 'Verder puzzelen') + ' · ' + save.title + ' · ' + stats);
   b.append(img);
-  if (floating) b.append(h('span','', 'Bezig<br>'+percent), h('span','go','›'));
+  if (floating) b.append(h('span','', 'Bezig<br>'+percent), h('span','go',ICON.next));
   else b.append(h('span', save.done ? 'stats' : 'percent', stats));
   return b;
 }
@@ -363,7 +363,30 @@ const allPuzzles: Artwork[] = [];
 for (let row = 0; collections.some(set => row < set.puzzles.length); row++) {
   for (const set of collections) if (set.puzzles[row]) allPuzzles.push(set.puzzles[row]);
 }
-const groups = [{ title: 'Alle', puzzles: allPuzzles }, ...collections];
+// Themed views reuse the original artwork and keep the gallery unique.
+const [farm, houses, holidays, dutch] = collections.map(c => c.puzzles);
+const themes = [
+  { title: 'Huisdieren', puzzles: [holidays[6], holidays[9], farm[3], holidays[7], farm[10], farm[4], farm[12], farm[13], farm[6], farm[7], holidays[3], holidays[4]] },
+  { title: 'Dieren', puzzles: [dutch[10], dutch[7], dutch[9], farm[11], holidays[8], farm[1], holidays[2], farm[0]] },
+  { title: 'Bloemen', puzzles: [dutch[5], farm[3], farm[6], dutch[0], houses[0], holidays[5], farm[0], houses[9]] },
+  { title: 'Winter', puzzles: [houses[4], dutch[1], holidays[0], farm[13], holidays[2], farm[12], holidays[6], holidays[7]] },
+  { title: 'Aan het water', puzzles: [houses[1], houses[7], dutch[4], houses[5], farm[5], houses[3], houses[2], dutch[10]] },
+  { title: 'Kunst', puzzles: [dutch[3], dutch[6], dutch[8], dutch[9], dutch[5], dutch[7], dutch[10], dutch[11]] },
+  { title: 'Herfst', puzzles: [farm[9], farm[8], houses[2], dutch[2]] },
+  { title: 'Avond', puzzles: [holidays[4], houses[8], farm[9], holidays[3], dutch[2], holidays[8]] },
+];
+// Give the new portraits a place directly below the holiday banner.
+const featuredPair = [holidays[6], holidays[9]];
+const galleryPuzzles = allPuzzles.filter(p => !featuredPair.includes(p));
+galleryPuzzles.splice(4, 0, ...featuredPair);
+const groups = [{ title: 'Alle', puzzles: galleryPuzzles }, ...collections, ...themes];
+const newPuzzles = new Set(holidays.slice(6,10));
+
+function collectionCover(index: number) {
+  const set = groups[index];
+  if (set.title === 'Huisdieren') return holidays[7]; // Chihuahua with the snow globe
+  return set.puzzles[[0,0,2,0,2][index] ?? 0] ?? set.puzzles[0];
+}
 
 let pendingArt: AbortController | undefined;
 async function openArt(puzzle: Artwork) {
@@ -424,7 +447,7 @@ function showHome() {
     screen.className += ' set-detail';
     const back = button('set-back',ICON.back,() => browse(0,true),'Terug naar collecties');
     header.append(back,h('h1','',groups[category].title));
-    thumbnail(groups[category].puzzles[0],header);
+    thumbnail(collectionCover(category),header);
   } else {
     header.append(h('h1','',overview ? 'Collecties' : 'Galerij'));
   }
@@ -441,7 +464,7 @@ function showHome() {
     input.click();
   });
   const sub = card.querySelector('span')!;
-  if (!detail) header.append(card,input,err);
+  header.append(card,input,err);
   input.addEventListener('change', async () => {
     const file = input.files?.[0];
     if (!file) return;
@@ -464,7 +487,7 @@ function showHome() {
     const strip = h('div','filters');
     groups.forEach(({title}, i) => {
       const chip = button('filter','', () => browse(i));
-      chip.textContent = title;
+      chip.textContent = ['Alle','Boerderij','Huizen','Feestdagen','Nederland'][i] ?? title;
       chip.setAttribute('aria-pressed',String(i === category));
       strip.append(chip);
     });
@@ -488,11 +511,11 @@ function showHome() {
     const b = button('set-cover','',() => browse(i,true),set.title + ' · ' + set.puzzles.length + ' puzzels');
     const art = h('span','cover-art');
     b.dataset.collection = String(i);
-    const covers = [[2,0],[2,1],[1,0],[2,0]][i-1] ?? [0,1];
+    const covers = [[2,0,4,6,9,11],[2,1,4,6,8,9],[7,0,1,8,2,6],[2,0,3,6,9,4]][i-1];
     covers.forEach(index => thumbnail(set.puzzles[index] ?? set.puzzles[0],art));
     const title = h('strong');
     title.textContent = set.title;
-    b.append(art,h('span','ribbon',set.puzzles.length + ' puzzels'),title,h('span','cover-next',ICON.next));
+    b.append(art,h('span','ribbon','Collectie'),title);
     grid.append(b);
   }
   if (overview) {
@@ -503,7 +526,7 @@ function showHome() {
     grid.append(all);
     groups.slice(1).forEach((set,i) => {
       const cover = button('set-card','',() => browse(i+1,true),set.title);
-      thumbnail(set.puzzles[[0,2,6,2][i]] ?? set.puzzles[0],cover);
+      thumbnail(collectionCover(i+1),cover);
       cover.append(h('strong','',set.title));
       grid.append(cover);
     });
@@ -513,6 +536,8 @@ function showHome() {
       if (!category && featured && groups[featured]) banner(featured);
       const b = button('art-tile','',() => openArt(s),s.title);
       thumbnail(s,b);
+      if (newPuzzles.has(s)) b.append(h('span','art-flag','Nieuw'));
+      else if (holidays.slice(0,3).includes(s)) b.append(h('span','art-flag seasonal','Kerstmis'));
       b.title = s.title;
       grid.append(b);
     });
